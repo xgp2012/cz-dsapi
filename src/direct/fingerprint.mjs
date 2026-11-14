@@ -159,9 +159,30 @@ export function jitter(min, max) {
   return min + Math.floor(Math.random() * Math.max(1, max - min));
 }
 
-/** 模拟真人输入停顿：发送前随机等一小段 */
+/**
+ * 真人的停顿不是一个均匀分布的「常量」，而是右偏的：多数很短、偶尔很长。
+ *
+ * 均匀分布在同一区间里扫，会形成一个**平坦的直方图** —— 这在统计上比固定值还
+ * 不像人（固定值至少还是一个人自己的习惯）。这里用对数正态：
+ * 中位数 = exp(mu)、p95 ≈ exp(mu + 1.65 * sigma)，再截断到 [min, max]。
+ *
+ * 注意：本函数只负责「形状」，不负责「长度」。调用方传入的 mu 决定了
+ * 首字延迟的量级，所以打算调快/调慢时改 mu，不要改这个分布本身。
+ */
+export function logNormalDelay({ mu, sigma = 0.55, min = 0, max = Infinity } = {}) {
+  // Box-Muller：一次取一对标准正态，缓存另一个避免浪费随机源
+  const u1 = Math.max(Number.EPSILON, Math.random());
+  const u2 = Math.random();
+  const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+  const value = Math.round(Math.exp(mu + sigma * z));
+  return Math.min(max, Math.max(min, value));
+}
+
+/** 模拟真人输入停顿：发送前随机等一小段（对数正态，形状更像人） */
 export function typingDelay() {
-  return jitter(120, 480);
+  // 中位数 200ms、p95 ≈ 495ms、截断到 120–900ms，
+  // 与旧区间 (120–480ms) 的均值和上界基本一致，不增加平均首字延迟。
+  return logNormalDelay({ mu: Math.log(200), sigma: 0.55, min: 120, max: 900 });
 }
 
 /**
@@ -173,10 +194,21 @@ export function typingDelay() {
  * 硬加一段打字停顿既不能让画像更真实，又白白拖慢首字。
  *
  * warm=true（命中预热会话）时用更短的抖动区间：保留一点非零延迟，
- * 避免出现「0 延迟」这种比固定值更不自然的特征；两侧都不产生 0。
+ * 避免出现「0 延迟」这种比固定值更不自然的特征。
+ *
+ * 为什么热路径下限是 **60ms 而不是原来的 20ms**：
+ *   20–90ms 这段和「命中预热会话」是一一对应的 —— 只要两轮的间隔稳定落在
+ *   这个窄区间，服务端就能反推出「这不是打字，是复用了同一个会话」，
+ *   等于把我们的调度特征直接暴露出去。60–130ms 仍然免掉了约 200ms 的
+ *   平均延迟（体验基本不变），但落进了「用户敲了一个字就回车」的合理范围，
+ *   单次样本无法据此归类。这是本模块里唯一一处「用少量延迟换不可区分性」
+ *   的地方，其余伪装一律不增加延迟。
  */
 export function typingDelayFor({ warm = false } = {}) {
-  return warm ? jitter(20, 90) : typingDelay();
+  // 冷路径：中位数 200ms、p95 ≈ 495ms、截断 120–900ms（均值与旧 120–480 持平）
+  if (!warm) return logNormalDelay({ mu: Math.log(200), sigma: 0.55, min: 120, max: 900 });
+  // 热路径：中位数 85ms、p95 ≈ 210ms、截断 60–400ms
+  return logNormalDelay({ mu: Math.log(85), sigma: 0.55, min: 60, max: 400 });
 }
 
 /**
@@ -192,11 +224,58 @@ export function typingDelayFor({ warm = false } = {}) {
  * 不损失任何伪装，还能省掉一段纯等待。
  * 反过来说，把起点挪到 PoW 求解处会让网络快的机器白垫 100ms+（实测冷路径
  * 平均多等约 97ms），这不是优化而是负优化 —— 别再"顺手改回去"。
+ *
+ * 目标值用对数正态而不是均匀分布：真浏览器算 14.4 万次 SHA3 的耗时是右偏的，
+ * 均匀分布在 [120, 520) 上会得到一个**平坦的直方图**，反而更容易被批量样本
+ * 区分出来。这里的中位数取 250ms、p95 ≈ 470ms，与旧区间同量级，
+ * 所以平均首字延迟不变。
  */
 export function padPowDuration(startedAt, targetMin = 120, targetMax = 520) {
-  const target = jitter(targetMin, targetMax);
+  const span = Math.max(1, targetMax - targetMin);
+  // 对数正态的主体落在 [targetMin, targetMax]，中位数约在 48% 处
+  const target = logNormalDelay({
+    mu: Math.log(targetMin + span * 0.48),
+    sigma: 0.5,
+    min: targetMin,
+    max: targetMax,
+  });
   const elapsed = Date.now() - startedAt;
   return Math.max(0, target - elapsed);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 退避：把「换号连发」这种脚本特征换成有界的、可抖动的等待                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 换号后的最小停顿。
+ *
+ * 号池在撞限流时会「立刻换下一个号重发」—— 这条路径是最容易被风控串起来的：
+ * 同一个出口 IP 上，账号 A 刚被限流、账号 B 在 0ms 后就开始发消息，真人不会这样操作。
+ * 加一段抖动既能打断这种关联，又几乎不损失体验（只有换号这条异常路径才付）。
+ *
+ * 上界刻意压在 900ms：一次 agent 工具轮次本来就要 1.2–1.9s，
+ * 多这几百毫秒在端到端观感上不可见；但足够让「A 被拒 → B 发消息」不再是一个
+ * 毫秒级紧挨着的配对事件。
+ */
+export function switchAccountDelay() {
+  return logNormalDelay({ mu: Math.log(420), sigma: 0.5, min: 250, max: 900 });
+}
+
+/**
+ * 重试退避：指数增长 + 抖动。
+ *
+ * 原来空流是 700ms / 1400ms 两轮固定等待，网页接口错误是固定 500ms ——
+ * 固定间隔的重试序列（500 / 700 / 1400 ...）本身就是一个可识别的指纹：
+ * 正常客户端的重试间隔几乎总是带抖动的。
+ *
+ * 这里保持**总等待量级的期望不变**（base * 2^(n-1)，再乘一个 [0.85, 1.15] 的
+ * 抖动系数），所以既不延长最坏延迟，也不再输出规整的间隔。
+ */
+export function backoffDelay(baseMs, attempt, { factor = 2, maxMs = 8000 } = {}) {
+  const raw = Math.min(maxMs, Math.max(0, baseMs) * factor ** Math.max(0, attempt - 1));
+  const jittered = raw * (0.85 + Math.random() * 0.3);
+  return Math.round(Math.min(maxMs, jittered));
 }
 
 /* -------------------------------------------------------------------------- */

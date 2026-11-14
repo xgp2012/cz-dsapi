@@ -4,10 +4,12 @@ import { ApiError, AuthExpiredError, PromptTooLongError, RateLimitError, Timeout
 import { sleep } from '../util.mjs';
 import { AccountPool } from './account-pool.mjs';
 import {
+  backoffDelay,
   buildBrowserHeaders,
   buildUploadHeaders,
   padPowDuration,
   runColdStartSequence,
+  switchAccountDelay,
   typingDelayFor,
 } from './fingerprint.mjs';
 import { PowSolver } from './pow.mjs';
@@ -301,8 +303,14 @@ export class DirectEngine {
 
           if (partialOutput) throw err;
           if (attempt >= maxAttempts) throw err;
-          // 池里还有别的号：立刻换，不等待
-          if (this.pool.hasAvailable()) continue;
+          // 池里还有别的号：换一个继续，但**不要**在同一个毫秒就发出去。
+          // 「A 被限流 → B 立刻发消息」是同 IP 多号最明显的关联特征，
+          // 真人换号/等待后重试不会与故障发生在同一瞬间。
+          // 这段停顿只在换号这条异常路径上付，正常请求完全不受影响。
+          if (this.pool.hasAvailable()) {
+            await sleep(switchAccountDelay(), signal).catch(() => {});
+            continue;
+          }
 
           // 其它号都在冷却：短时间内能恢复就等一下，否则直接抛
           const wait = this.pool.nextAvailableAt() - Date.now();
@@ -423,7 +431,9 @@ export class DirectEngine {
           if (res.status === 401 || res.status === 403) throw new AuthExpiredError();
           if (res.status === 429 || /频繁|rate/i.test(message)) throw new RateLimitError(message);
 
-          // 网页接口返回错误：重试最多 3 次再抛错
+          // 网页接口返回错误：重试最多 3 次再抛错。
+          // 退避用指数 + 抖动（backoffDelay）：500 / 1000 / 2000 的期望不变，
+          // 但不再输出「500、500、500」这种规整到毫秒的固定间隔。
           apiRetries += 1;
           if (apiRetries <= API_ERROR_MAX_RETRIES) {
             this.log.warn(
@@ -431,7 +441,8 @@ export class DirectEngine {
               { status: res.status, code },
             );
             if (API_ERROR_RETRY_DELAY_MS > 0) {
-              await sleep(API_ERROR_RETRY_DELAY_MS, signal).catch(() => {});
+              const waitMs = backoffDelay(API_ERROR_RETRY_DELAY_MS, apiRetries);
+              await sleep(waitMs, signal).catch(() => {});
             }
             continue;
           }
@@ -513,10 +524,13 @@ export class DirectEngine {
         if (!emittedContent && !emittedReasoning) {
           // 被限流时接口常常只回一个空的 event: ready。先短等重试几次：
           // 不少空流只是瞬时抖动，直接抛 429 会让 agent 的工具调用轮次「丢流」失败。
+          //
+          // 退避用指数 + 抖动而不是 700/1400 两档定值：定值重试在服务端看来是
+          // 「同一个客户端以毫秒级精度在 0.7s、2.1s 各发了一次」，本身就是指纹。
           if (emptyRetries < 2) {
             emptyRetries += 1;
             powHeader = null; // PoW 是一次性的，重试前必须换新的
-            const waitMs = 700 * emptyRetries;
+            const waitMs = backoffDelay(700, emptyRetries, { maxMs: 3000 });
             this.log.warn(
               `账号 #${account.index + 1} 收到空流，${waitMs}ms 后重试（${emptyRetries}/2）`,
             );

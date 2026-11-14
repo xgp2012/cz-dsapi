@@ -202,3 +202,109 @@ test('设备画像：同一 token 在重建号池后设备 ID 保持不变', () 
   assert.ok(first && first.length > 8, 'deviceId 应该是有效值');
   assert.equal(again, first, '设备画像必须长期稳定，否则请求特征会跳变');
 });
+
+/* ------------------------------------------------------------------ *
+ * 风险评估与选号
+ *
+ * 纯轮询会让所有账号的风险**同步上升**（每个号被打到的概率相等），
+ * 所以 pick() 改为「在可用号里挑近期风险分最低的」，同分时保留游标顺序。
+ * ------------------------------------------------------------------ */
+
+/** 绕开 markLimited 的冷却，只往事件流里塞一笔历史事件（便于构造过期场景） */
+function pushRisk(account, weight, at) {
+  account.riskEvents.push({ at, weight });
+}
+
+test('风险分：健康账号为 0，登录态失效直接顶到上限', () => {
+  const p = pool(2);
+  assert.equal(p.riskScore(p.accounts[0]), 0);
+  p.markUnavailable(p.accounts[1], 60_000, '登录态失效', { authFailed: true });
+  assert.equal(p.riskScore(p.accounts[1]), 100);
+});
+
+test('风险分：限流会抬高评分，且按半衰期随时间衰减', () => {
+  const p = pool(1);
+  const account = p.accounts[0];
+  const now = Date.now();
+  pushRisk(account, 15, now);
+  const fresh = p.riskScore(account, now);
+  assert.equal(fresh, 15);
+
+  // 2 小时（一个半衰期）后应减半
+  const half = p.riskScore(account, now + 2 * 60 * 60_000);
+  assert.ok(half >= 7 && half <= 8, `半衰期后应约 7.5，实际 ${half}`);
+
+  // 很久以后应接近 0（但不会变负）
+  assert.equal(p.riskScore(account, now + 72 * 60 * 60_000), 0);
+});
+
+test('风险分：markLimited 会真的记事件，不是只看 limitedCount', () => {
+  const p = pool(1);
+  const account = p.pick();
+  p.release(account);
+  p.markLimited(account, 1000);
+  assert.ok(p.riskScore(account) >= 14, '一次限流的实时评分应接近 RISK_LIMITED=15');
+  assert.equal(account.riskEvents.length, 1);
+});
+
+test('风险分：markHealthy 不清空事件流（成功一次不代表历史风险消失）', () => {
+  const p = pool(1);
+  const account = p.pick();
+  p.markLimited(account, 1);
+  p.markHealthy(account);
+  assert.equal(account.riskEvents.length, 1, '事件必须保留，由时间衰减负责消退');
+  assert.ok(p.riskScore(account) > 0);
+});
+
+test('选号：多号时优先挑风险分低的', () => {
+  const p = pool(3);
+  // 让 0 号带上一次限流，1、2 号干净
+  pushRisk(p.accounts[0], 15, Date.now());
+
+  const picked = [p.pick().index, p.pick().index];
+  assert.ok(!picked.includes(0), `高风险号在被挑走前不应被选中，实际选中 ${picked}`);
+});
+
+test('选号：风险分相同则保持轮询公平性', () => {
+  const p = pool(3);
+  // 三个号评分都为 0，游标顺序应该和旧行为完全一致
+  assert.deepEqual([p.pick().index, p.pick().index, p.pick().index], [0, 1, 2]);
+  assert.equal(p.pick().index, 0);
+});
+
+test('选号：单号池永远是它自己（不因风险分而拒绝服务）', () => {
+  const p = pool(1);
+  const account = p.pick();
+  p.release(account);
+  p.markLimited(account, 1);
+  account.cooldownUntil = 0; // 冷却结束后必须重新可用
+  assert.equal(p.pick(), account, '只有一个号时没有选择余地，不能因为评分高就不给用');
+});
+
+test('选号：冷却中的号无论评分多低都不会被选中', () => {
+  const p = pool(2);
+  p.markLimited(p.accounts[0], 60_000);
+  assert.equal(p.accounts[0].cooldownUntil > Date.now(), true);
+  for (let i = 0; i < 3; i += 1) {
+    const picked = p.pick();
+    p.release(picked);
+    assert.equal(picked.index, 1);
+  }
+});
+
+test('status 暴露风险分', () => {
+  const p = pool(1);
+  const [before] = p.status();
+  assert.equal(before.risk, 0);
+  p.markLimited(p.accounts[0], 1);
+  const [after] = p.status();
+  assert.ok(after.risk >= 14, `status.risk 应反映当前评分，实际 ${after.risk}`);
+});
+
+test('风险事件表有上限，不会随运行时间无限增长', () => {
+  const p = pool(1);
+  const account = p.accounts[0];
+  for (let i = 0; i < 200; i += 1) p.markLimited(account, 1);
+  assert.ok(account.riskEvents.length <= 64, `事件表应被裁剪，实际 ${account.riskEvents.length}`);
+});
+

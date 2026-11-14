@@ -26,6 +26,7 @@
     - [14.7 打包成 Windows 单 exe](#147-打包成-windows-单-exescriptsbuild-exemjs) · [14.8 Docker 镜像](#148-docker-镜像dockerfile) · [14.9 CI 构建镜像](#149-cigithub-actions-构建镜像githubworkflowsdockeryml)
 15. [已知问题与技术债](#15-已知问题与技术债)
 16. [常见开发任务：改哪里](#16-常见开发任务改哪里)
+    - [16.9 首字延迟（TTFT）](#169-首字延迟ttft哪段能动哪段别动) · [16.11 防封：分布、退避与风险评估](#1611-防封分布退避与风险评估)
 17. [调试手册](#17-调试手册)
 18. [附录 A：内部数据结构速查](#附录-a内部数据结构速查)
 19. [附录 B：关键常量表](#附录-b关键常量表)
@@ -1224,7 +1225,7 @@ ApiError(status, message, {type, code, param})
 | 行为 | `DEEPSEEK_THINKING`(always) `DEEPSEEK_SEARCH`(false) `DEEPSEEK_MANAGE_TOGGLES`(true) `DEFAULT_MODEL` |
 | 伪装 | `DEEPSEEK_DEVICE_PROFILE`(chrome-win) `DEEPSEEK_COLD_START`(true) `DEEPSEEK_HUMAN_TIMING`(true) |
 | 服务 | `HOST`(127.0.0.1) `PORT`(8787) `API_KEY` `CORS_ORIGIN`(*) `LOG_LEVEL`(info) |
-| 浏览器 | `BROWSER_HEADLESS` `CHROMIUM_EXECUTABLE` `CHROMIUM_DEPS_DIR` `BROWSER_WIDTH/HEIGHT/LOCALE` |
+| 浏览器 | `BROWSER_HEADLESS` `BROWSER_STEALTH`(true) `CHROMIUM_EXECUTABLE` `CHROMIUM_DEPS_DIR` `BROWSER_WIDTH/HEIGHT/LOCALE` |
 | 运行 | `CONCURRENCY`(1) `QUEUE_LIMIT`(64) `REQUEST_TIMEOUT_MS`(240s) `FIRST_TOKEN_TIMEOUT_MS`(90s) |
 | 时序 | `POLL_INTERVAL_MS`(60) `SETTLE_MS`(800) `SEND_INTERVAL_MS`(4000) `DIRECT_SEND_INTERVAL_MS`(0) `REASONING_HOLD_MS`(900) |
 | 限流 | `ACCOUNT_COOLDOWN_MS`(60s) `MAX_COOLDOWN_WAIT_MS`(5s) `RATE_LIMIT_BACKOFF_MS`(4s) |
@@ -1303,7 +1304,7 @@ gh run list --repo <owner>/<repo>        # 看 CI 结果
 |---|---|---|
 | `go test ./...` | 通过 | PoW 哈希/求解全部通过 |
 | `npm run pow:build` | 生成 `bin/ds-pow`（Windows：`bin/ds-pow.exe`） | 与测试向量一致 |
-| `npm test` | **309 tests / 309 pass / 0 fail / 0 skipped**（轻量组）+ 浏览器组单独 **19 / 19 pass** | 合计 328。浏览器组需要本机有 Playwright 的 Chromium，缺失时自动 skip；两组由 `scripts/test.mjs` 分批跑（见 §14.1） |
+| `npm test` | **323 tests / 323 pass / 0 fail / 0 skipped**（轻量组）+ 浏览器组单独 **19 / 19 pass** | 合计 342。浏览器组需要本机有 Playwright 的 Chromium，缺失时自动 skip；两组由 `scripts/test.mjs` 分批跑（见 §14.1） |
 
 > 数字会随改动增长，别把它当基线卡死。真正的判据是 **0 fail / 0 skipped**；
 > 如果 `npm test` 报的数字明显少于上表，先确认是不是浏览器组被 skip 了。
@@ -1930,7 +1931,6 @@ direct 引擎从收到请求到首个 token，时间构成：
 首字省 240–1000ms，代价是 PoW 只花 20–30ms 就发出 completion，特征更像机器。
 这是留给使用者的显式权衡，不要用“默认优化”的方式偷偷替他做。
 
-
 ### 16.10 改发布流程 / 加一种交付形态
 
 现状是三种形态（源码 / Windows exe / Docker），共用同一份 `src/`。加新形态时按这个清单走：
@@ -1951,6 +1951,73 @@ Docker 相关的两个必查项单独列一下，它们最容易漏：
    只能从 builder 阶段拷。写过 `COPY bin/ ./bin/` 会直接构建失败。
 2. **`.gitattributes` 的 LF 规则。** Dockerfile 的 `\` 续行遇到 CRLF 会断，
    shell 脚本会 `bad interpreter`。新增文件类型时想清楚该用哪种换行。
+
+### 16.11 防封：分布、退避与风险评估
+
+防封优化的总原则是**「不牺牲体验」**：凡是会增加常路径延迟的方案一律不做，
+只做「只在异常路径付费」或「零成本」的改动。
+
+| 项 | 旧做法 | 现在 | 延迟成本 |
+|---|---|---|---|
+| 时序形状 | `jitter()` 均匀分布 | `logNormalDelay()` 对数正态（右偏） | **无**（均值不变） |
+| 冷路径打字停顿 | 均匀 120–480ms | 对数正态，中位数 200ms / p95≈495ms / 截断 120–900ms | 无（均值持平） |
+| 热路径打字停顿 | 20–90ms | 60–400ms，中位数 85ms | ≈ +45ms，仅热路径 |
+| 换号后停顿 | **0ms（立刻换号连发）** | `switchAccountDelay()` 250–900ms | 仅换号异常路径 |
+| 空流重试 | 定值 700 / 1400ms | `backoffDelay(700, n)`，指数 + ±15% 抖动 | 无（期望相同） |
+| 接口错误重试 | 定值 500ms × 3 | `backoffDelay(500, n)` → 500/1000/2000 | 无 |
+| 选号 | 纯轮询 | 可用号里挑**近期风险分**最低的 | 无 |
+| browser 特征 | 只有 `--disable-blink-features` | + `stealth.mjs` 注入 | 无 |
+
+**为什么均匀分布反而是破绽**：均匀分布在区间里扫，会形成**平坦的直方图**；
+固定值至少还是「一个人自己的习惯」，平坦分布连这个都没有。真人的停顿是右偏的
+（多数很快、偶尔很长），对数正态只是把形状改对，长度不变。
+
+**为什么热路径反而要多付 45ms**：旧区间 20–90ms 与「命中预热会话」是一一对应的 ——
+只要两轮间隔稳定落在这个窄区间，服务端就能反推出「这不是打字，是复用了同一个会话」。
+60–400ms 仍然免掉约 200ms 的**平均**延迟，但单次样本落进了「敲一个字就回车」的
+合理范围，无法据此归类。这是全项目唯一一处「用少量延迟换不可区分性」的地方。
+不想付这 45ms 的话，把 `typingDelayFor` 里 warm 分支的 `min` 改回 20 即可，
+其余改动不受影响。
+
+**换号停顿为什么必须有**：`client.mjs` 撞限流后会 `hasAvailable() → continue`，
+旧实现是**下一个号在同一个毫秒就发出去**。同出口 IP 上「A 被限流、B 立刻发消息」
+是最好串的关联特征。上界 900ms 是为了在端到端观感上不可见（一次工具轮次本就要 1.2–1.9s）。
+
+**风险评估（`AccountPool#riskScore`）**：
+
+```js
+riskEvents: [{ at, weight }]      // 只记事件，分值读取时按 2h 半衰期折算
+RISK_LIMITED = 15  RISK_ERROR = 5  RISK_AUTH_FAILED = 100   上限 100
+```
+
+- 用**半衰期衰减**而不是 `limitedCount` 那种终身累计：否则「三周前偶尔撞过一次限流、
+  之后一直健康」的号会被永久排在最后 —— 那是惩罚历史，不是评估风险；
+- `markHealthy()` **不清空**事件流：成功一次不能证明历史风险不存在；
+- `pick()` 在可用号里取评分最低的，**同分时严格保留游标顺序**（轮询公平性不变）；
+- 单号池、以及全部同分时行为与旧轮询**完全一致**，不引入任何新语义；
+- 这是**纯排序**，不做主动限流，永远不因为评分高而拒绝服务；
+- 事件表上限 64 条，长期运行不会无限增长。
+
+**browser 引擎的反检测补丁（`src/browser/stealth.mjs`，`BROWSER_STEALTH`）**：
+
+修 `navigator.webdriver`（Playwright 下为 `true`，`--disable-blink-features=AutomationControlled`
+**改不动它** —— 那是 blink 的自动化标志，跟这个属性无关）、缺失的 `window.chrome`、
+空的 `navigator.plugins`/`languages`、以及 `permissions.query('notifications')` 的返回值。
+只改这几个属性、不碰 DOM、不发请求、不改 timing，所以对 DOM 轮询与原始流抓取零影响、零延迟。
+
+刻意**不做** Canvas / WebGL / AudioContext 指纹：那些需要真实 GPU 结果，硬编码返回值
+反而制造「所有人共用同一个 canvas hash」这个**更新**的特征，比不补更糟。
+
+**已知做不到的**（写在 `fingerprint.mjs` 顶部注释里）：TLS/JA3 由 Node undici 决定，
+改不了；数美 deviceToken 必须执行 JS 才有，只有 browser 引擎能拿到。
+
+**没做、也不建议做的**：
+
+| 方案 | 为什么没做 |
+|---|---|
+| 每号 60s 消息配额（主动拦截） | 单号场景下第 4 条会被本地挡住等数十秒，**直接违反「不牺牲体验」**。风险分散改由评分排序实现 |
+| 每号独立出口 IP | 唯一能真正解耦多号的措施，但要给 `AccountPool` 加 `proxy` 并透传给 undici 的 `Agent`，属于架构改动，不是防封调参 |
+| 对数正态拉长冷路径尾（p99 到 1.5s+） | 统计上更像人，但均值会涨 100–300ms，属于牺牲体验 |
 
 ---
 
@@ -1973,7 +2040,7 @@ Docker 相关的两个必查项单独列一下，它们最容易漏：
 | `流式正文与权威文本分叉且无法安全补齐` | 客户端可能缺一段，需要看 DOM 序列化差异 |
 | `原始补全流未收完整且 DOM 未确认生成结束，拒绝返回` | 主动失败（不变量 I7） |
 | `DOM 读取中断，等待页面原始补全流收尾` | 救生艇启动，结果可能仍正常 |
-| `账号 #N 触发限流/不可用，停用 Xs` | 号池在换号 |
+| `账号 #N 触发限流/不可用，停用 Xs` | 号池在换号。括号里的「风险评估 N」是该号的近期风险分（§16.11），持续升高说明这个号在被持续针对 |
 | `账号 #N 探活通过，已自动恢复` | **好消息**：后台探活把一个停用号救回来了，不需要人工重启（§6.6） |
 | `账号 #N 探活失败（kind，连续 N 次）` | `kind=limited`/`unknown` 只是记账（不延长停用），不必处理；只有 `kind=auth` 意味着 token 真的失效，需要重新 auth |
 | `账号 #N 登录态失效（探活判定）` | 号池里该号的 token 已确认失效。其余账号继续服务；新 token 粘进控制台后，重启或等探活自动恢复 |
@@ -2101,8 +2168,11 @@ node --test --test-name-pattern="DSML" "test/*.test.mjs"
 | SSRF：允许的协议 | `http:` / `https:` | `net-guard.mjs` |
 | `POW_POOL_SIZE`（每号预解 PoW 数） | 2 | `direct/client.mjs` |
 | PoW 补齐窗口（冷路径） | 120–520ms | `direct/fingerprint.mjs` |
-| `typingDelay` 冷路径（新建会话） | 120–480ms | `direct/fingerprint.mjs` |
-| `typingDelayFor({warm:true})` 热路径 | 20–90ms | `direct/fingerprint.mjs` |
+| `typingDelay` 冷路径（新建会话） | 对数正态，截断 120–900ms（中位数 200、p95≈495） | `direct/fingerprint.mjs` |
+| `typingDelayFor({warm:true})` 热路径 | 对数正态，截断 60–400ms（中位数 85） | `direct/fingerprint.mjs` |
+| `switchAccountDelay`（换号停顿） | 250–900ms（中位数 420） | `direct/fingerprint.mjs` |
+| 风险分半衰期 / 事件权重 | 2h / 限流 15、报错 5、失效 100（上限 100） | `direct/account-pool.mjs` |
+| 风险事件表上限 | 64 条 | `direct/account-pool.mjs` |
 | SSE keep-alive 间隔 | 15_000 | `src/sse.mjs` |
 | 默认 PoW difficulty 兜底 | 144000 | `deepseek_pow.go` |
 | `cancelCheckMask` | 0x3FF（每 1024 次检查） | `deepseek_pow.go` |

@@ -192,6 +192,9 @@ export function loadConfig(rawEnv = process.env) {
     },
     browser: {
       headless: bool(env.BROWSER_HEADLESS, true),
+      // 反自动化检测补丁（src/browser/stealth.mjs）：修 navigator.webdriver 等
+      // headless 特征。默认开；排查「补丁弄坏页面」时可以关掉。
+      stealth: bool(env.BROWSER_STEALTH, true),
       executablePath: str(env.CHROMIUM_EXECUTABLE) || '',
       // 无 root 环境下，把 .deb 解包到本地目录，通过 LD_LIBRARY_PATH 供 Chromium 使用
       depsDir: expandHome(str(env.CHROMIUM_DEPS_DIR, path.join(os.homedir(), '.local', 'chromium-deps'))),

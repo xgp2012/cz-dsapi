@@ -21,7 +21,7 @@ npm run setup:browser  # 下载 Playwright 的 Chromium（browser 引擎与浏�
 npm run pow:build      # 编译 Go PoW 求解器 → bin/ds-pow（Windows 上是 bin/ds-pow.exe）
 npm run auth -- '<userToken>'
 npm start              # 前台跑；或用 npm run up 后台跑
-npm test               # 328 个用例（309 + 19 浏览器）；没有 Chromium 时浏览器用例会自动 skip
+npm test               # 342 个用例（323 + 19 浏览器）；没有 Chromium 时浏览器用例会自动 skip
 npm run exe            # 打包成 Windows 单 exe → dist/win-x64/（目标机器零安装）
 docker build -t cz-dsapi .   # 构建镜像（需要本地有 docker）
 ```

@@ -607,6 +607,7 @@ npm run auth -- --list      # 查看号池（token 打码）
 | `REASONING_HOLD_MS` | `900` | 首段正文最多等思考多久 |
 | `WARMUP` | `true` | 启动时预热（browser：Chromium；direct：PoW+会话） |
 | `BROWSER_CAPTURE` | `true` | browser 引擎抓页面原始补全流，保证工具调用 token 不丢 |
+| `BROWSER_STEALTH` | `true` | browser 引擎的反自动化检测补丁（修 `navigator.webdriver` 等 headless 特征）；排查补丁问题时关掉 |
 | `BROWSER_CAPTURE_WAIT_MS` | `20000` | DOM 判定结束后，最多再等原始流收尾多久（补尾部 token） |
 | `MAX_PROMPT_CHARS` | `100000` | 单次输入框上限；超过就拆附件 |
 | `MAX_ATTACHMENT_CHARS` | `2000000` | 拆到附件的上下文上限（字符） |

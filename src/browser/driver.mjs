@@ -3,6 +3,7 @@ import path from 'node:path';
 import { chromium } from 'playwright';
 
 import { installPageHelpers } from './page-scripts.mjs';
+import { installStealth } from './stealth.mjs';
 import { buildLaunchEnv, resolveChromiumExecutable } from './env.mjs';
 import { Semaphore } from './semaphore.mjs';
 import { createCompletionCapture } from './stream-capture.mjs';
@@ -116,6 +117,12 @@ export class DeepSeekWeb {
     });
 
     await this.context.addInitScript(installPageHelpers);
+    // 反自动化检测补丁：只改 navigator / window 上的几个属性，不碰 DOM，
+    // 所以对上面 installPageHelpers 的 DOM 序列化零影响，也不带来任何延迟。
+    // 可以通过 BROWSER_STEALTH=false 关掉，便于排查「补丁把页面弄坏」这类问题。
+    if (this.config.browser.stealth !== false) {
+      await this.context.addInitScript(installStealth);
+    }
     await this.context.addInitScript(
       ({ token }) => {
         try {

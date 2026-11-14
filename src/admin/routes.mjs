@@ -133,6 +133,7 @@ const ENV_SCHEMA = [
 
   /* ------------------------ 浏览器引擎 ------------------------ */
   { key: 'BROWSER_HEADLESS', group: '浏览器引擎', label: '无头模式', type: 'boolean' },
+  { key: 'BROWSER_STEALTH', group: '浏览器引擎', label: '反自动化检测补丁', type: 'boolean', help: '修正 navigator.webdriver 等 headless 特征；关掉可排查补丁导致的页面问题' },
   { key: 'BROWSER_USER_AGENT', group: '浏览器引擎', label: '浏览器 UA', type: 'text' },
   { key: 'BROWSER_WIDTH', group: '浏览器引擎', label: '窗口宽', type: 'number', min: 200 },
   { key: 'BROWSER_HEIGHT', group: '浏览器引擎', label: '窗口高', type: 'number', min: 200 },
@@ -678,6 +679,7 @@ export function createAdminHandler({ config, logger, web, server }) {
 
       /* 浏览器引擎 */
       BROWSER_HEADLESS: b(config.browser.headless),
+      BROWSER_STEALTH: b(config.browser.stealth),
       BROWSER_USER_AGENT: config.browser.userAgent,
       BROWSER_WIDTH: b(config.browser.viewport.width),
       BROWSER_HEIGHT: b(config.browser.viewport.height),

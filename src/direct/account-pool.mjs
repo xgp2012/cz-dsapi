@@ -3,12 +3,30 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
+ * 风控分数的半衰期：每过一个半衰期，历史事件对风险分的贡献减半。
+ *
+ * 作用是把「历史限流次数」从**终身累计**变成**近期活跃度**：
+ * 一个号三周前被限流两次、之后一直正常，不该继续背着这个包袱；
+ * 而十分钟内被限流两次的号，此刻确实高危。
+ */
+const RISK_HALF_LIFE_MS = 2 * 60 * 60_000;
+
+/** 单次事件的等效风险分（未衰减时） */
+const RISK_LIMITED = 15;
+const RISK_ERROR = 5;
+const RISK_AUTH_FAILED = 100;
+
+/**
  * 账号池。
  *
  * DeepSeek 网页是按「窗口内消息条数」限流的，不是按发送间隔，
  * 所以多准备几个 userToken，撞限流就换下一个，比干等冷却快得多。
  *
  * 每个账号有独立的：门禁（冷却）、PoW 预解、会话预建、设备 ID。
+ *
+ * 选号策略：纯轮询会让所有号的风险**同步上升**（每个号被打到的概率相等），
+ * 所以 pick() 在轮询的基础上优先挑近期风险分低的号 —— 让状态好的号多担一点，
+ * 状态差的号自然歇一歇。这是纯排序，不做主动限流，不会挡住任何请求。
  */
 export class AccountPool {
   constructor({ tokens, dataDir, logger, maxInflightPerAccount = 0 }) {
@@ -41,6 +59,12 @@ export class AccountPool {
       lastUsedAt: 0,
       requests: 0,
       /**
+       * 风险分的事件流：只记「什么时候发生了什么」，分值在读取时按半衰期折算。
+       * 只存 { at, weight } 而不是直接累加分数，是为了让「时间衰减」可计算 ——
+       * 直接累加的分数无法回溯它是多久以前攒下的。
+       */
+      riskEvents: [],
+      /**
        * 后台探活（见 src/account-monitor.mjs）：
        * 账号被停用后不是死等 24h 或人工重启，而是由探活循环定期复检、
        * 成功就自动恢复。这四个字段全部由探活循环写入。
@@ -65,19 +89,65 @@ export class AccountPool {
     return true;
   }
 
-  /** 轮询取一个可用账号；全都不可用就返回 null */
+  /**
+   * 记一笔风险事件（写入时不做任何计算，只入队）。
+   * 事件表按需裁剪：超过 64 条时丢掉最旧的，避免长期运行后无限增长。
+   */
+  #recordRisk(account, weight, now = Date.now()) {
+    account.riskEvents.push({ at: now, weight });
+    if (account.riskEvents.length > 64) account.riskEvents.splice(0, account.riskEvents.length - 64);
+  }
+
+  /**
+   * 读风险分（0–100），按半衰期对每个历史事件做指数衰减。
+   *
+   * 为什么不是只累加次数：`limitedCount` 是终身累计的，用它做排序会让
+   * 一个「早期偶尔撞限流、现在很健康」的号永久排在最后 —— 那是惩罚历史，不是评估风险。
+   */
+  riskScore(account, now = Date.now()) {
+    if (!account) return 0;
+    if (account.authFailed) return RISK_AUTH_FAILED;
+    let total = 0;
+    const decay = Math.LN2 / RISK_HALF_LIFE_MS;
+    for (const event of account.riskEvents) {
+      total += event.weight * Math.exp(-(now - event.at) * decay);
+    }
+    return Math.round(Math.min(100, total));
+  }
+
+  /**
+   * 轮询取一个可用账号；全都不可用就返回 null。
+   *
+   * 在两个条件下仍保持纯轮询，不引入任何额外行为：
+   *   - 池里只有一个号（本来就没有选择余地）；
+   *   - 候选号的风险分完全相同（此时排序没有意义）。
+   *
+   * 多号时从「游标之后的第一个可用」开始，在整轮可用号里挑风险分最低的；
+   * 分数相同就保留游标顺序（严格小于比较），轮询的公平性不被破坏。
+   */
   pick(now = Date.now()) {
+    const start = this.cursor;
+    let best = null;
+    let bestScore = Infinity;
     for (let i = 0; i < this.accounts.length; i += 1) {
-      const account = this.accounts[(this.cursor + i) % this.accounts.length];
-      if (this.#usable(account, now)) {
-        this.cursor = (account.index + 1) % this.accounts.length;
-        account.lastUsedAt = now;
-        account.requests += 1;
-        account.inflight += 1;
-        return account;
+      const account = this.accounts[(start + i) % this.accounts.length];
+      if (!this.#usable(account, now)) continue;
+      if (this.accounts.length === 1) {
+        best = account;
+        break;
+      }
+      const score = this.riskScore(account, now);
+      if (score < bestScore) {
+        best = account;
+        bestScore = score;
       }
     }
-    return null;
+    if (!best) return null;
+    this.cursor = (best.index + 1) % this.accounts.length;
+    best.lastUsedAt = now;
+    best.requests += 1;
+    best.inflight += 1;
+    return best;
   }
 
   /**
@@ -109,9 +179,10 @@ export class AccountPool {
     account.cooldownUntil = Math.max(account.cooldownUntil, Date.now() + ms);
     account.limitedCount += 1;
     account.lastError = '触发限流';
+    this.#recordRisk(account, RISK_LIMITED);
     const seconds = Math.round(ms / 100) / 10;
     this.log.warn(
-      `账号 #${account.index + 1} 触发限流，冷却 ${seconds}s（池内还有 ${
+      `账号 #${account.index + 1} 触发限流，冷却 ${seconds}s（风险评估 ${this.riskScore(account)}，池内还有 ${
         this.accounts.filter((a) => a !== account && a.cooldownUntil <= Date.now()).length
       } 个可用）`,
     );
@@ -126,6 +197,7 @@ export class AccountPool {
     account.errorCount += 1;
     account.lastError = reason;
     if (authFailed) account.authFailed = true;
+    this.#recordRisk(account, authFailed ? RISK_AUTH_FAILED : RISK_ERROR);
     const seconds = Math.round(ms / 100) / 10;
     this.log.warn(
       `账号 #${account.index + 1} 不可用（${reason}），停用 ${seconds}s（池内还有 ${
@@ -138,6 +210,8 @@ export class AccountPool {
     account.cooldownUntil = 0;
     account.authFailed = false;
     account.lastError = null;
+    // 注意：**不清空 riskEvents**。一次成功不能证明历史风险不存在，
+    // 真正的恢复是让事件随时间自然衰减（见 riskScore 的半衰期）。
   }
 
   /* ------------------------------------------------------------------ *
@@ -221,6 +295,8 @@ export class AccountPool {
       lastProbeAt: a.lastProbeAt || null,
       probeFailures: a.probeFailures,
       recovered: a.recovered,
+      // 近期风险评估（0–100，历史事件按 2h 半衰期衰减）。选号时优先用低分号。
+      risk: this.riskScore(a, now),
     }));
   }
 
