@@ -24,8 +24,38 @@ import {
 const samples = (fn, n = 4000) => Array.from({ length: n }, fn);
 const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
 
+/**
+ * 用固定种子跑一段代码，把 `Math.random` 换成可复现的 PRNG。
+ *
+ * 为什么需要：验证「分布形状」的用例天然是**统计**断言，用真随机源跑
+ * 就是概率性的 —— 实测满负载跑全量时会偶发失败（单独跑 8/8 通过），
+ * 而这类 flake 会直接让 CI 红、并且没人能从失败信息里看出原因。
+ * 换种子后同一台机器上永远得到同一批样本，形状变了（比如退回均匀分布）
+ * 仍然会红，但不会再随机红。
+ *
+ * node:test 在同一文件内是串行的，所以临时替换 Math.random 不会串到别的用例；
+ * 这里仍然用 try/finally 还原，避免异常路径把全局污染带出去。
+ */
+function withSeed(seed, fn) {
+  const original = Math.random;
+  let state = seed >>> 0;
+  // mulberry32：够用的确定性 PRNG，不需要依赖
+  Math.random = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  try {
+    return fn();
+  } finally {
+    Math.random = original;
+  }
+}
+
 test('typingDelayFor：冷路径落在 120–900ms，且中位数明显低于均值（右偏）', () => {
-  const xs = samples(() => typingDelayFor({ warm: false }));
+  const xs = withSeed(20240101, () => samples(() => typingDelayFor({ warm: false })));
   // logNormalDelay 的截断是闭区间 [min, max]
   for (const delay of xs) assert.ok(delay >= 120 && delay <= 900, `冷路径延迟 ${delay} 越界`);
   const sorted = [...xs].sort((a, b) => a - b);
@@ -79,12 +109,17 @@ test('padPowDuration：目标耗时是右偏分布，不再平坦', () => {
   // 用「已经消耗 0ms」的虚拟起点采样，直接观察目标值的分布形状。
   // 均匀分布在 [120,520) 上，中位数会落在 320 附近且与均值几乎相等；
   // 对数正态的中位数应明显低于均值。
-  const targets = [];
-  for (let i = 0; i < 2000; i += 1) {
-    const startedAt = Date.now();
-    const pad = padPowDuration(startedAt);
-    targets.push(Date.now() - startedAt + pad);
-  }
+  //
+  // 固定种子：这条断言是统计性的，用真随机源会偶发失败（见 withSeed 的说明）。
+  const targets = withSeed(987654321, () => {
+    const out = [];
+    for (let i = 0; i < 2000; i += 1) {
+      const startedAt = Date.now();
+      const pad = padPowDuration(startedAt);
+      out.push(Date.now() - startedAt + pad);
+    }
+    return out;
+  });
   const sorted = [...targets].sort((a, b) => a - b);
   const median = sorted[Math.floor(sorted.length / 2)];
   assert.ok(median < mean(targets) - 10, `PoW 补时应右偏：median=${median} vs mean=${Math.round(mean(targets))}`);
