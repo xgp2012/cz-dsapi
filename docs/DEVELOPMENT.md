@@ -896,9 +896,16 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 
 #### 失败语义
 
-代理挂了 → 该账号的请求抛 `UpstreamError`（消息里带代理地址）→ 命中 §6.2 的
-「账号级失败」路径：`markUnavailable` + 同一次请求内换下一个号重试。
-不需要为代理单独写重试逻辑，也不该把整轮请求打死。
+代理挂了 → `#request` 把代理层错误包成 `UpstreamError`（`code: 'proxy_unavailable'`，
+消息里带打码后的代理地址）→ 命中 §6.2 的「账号级失败」路径：
+`markUnavailable` + 同一次请求内换下一个号重试。
+
+> 为什么必须包成 `UpstreamError`：普通 `Error` 不属于账号级失败，会直接冒到客户端
+> （400），既不会冷却这个号、也不会换号 —— 表现就是「一个出口挂了，整个服务开始报错」。
+> 这是端到端验证（`npm run verify:proxy`）抓到的真实缺口，单测覆盖不到
+> （单测只测池子的 `markFailed`，测不到「请求层怎么归类」）。
+> 同时 `proxyFetch` 的错误包装做了幂等判断（`withProxyContext`），避免出现
+> 「经代理 X 请求失败：代理 X 不可用：…」这种重复前缀。
 
 #### 边界与已知缺口
 
@@ -906,16 +913,26 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
   `socks5+http://` 之类）`parseProxy` 直接报错，不假装支持。
 - **TLS 校验保持默认**（`servername` = 目标主机名）。没有提供关闭校验的开关 ——
   代理只应该转发流量，不该成为中间人的理由。
-- **已知未覆盖**：CONNECT / SOCKS 握手之后的 **TLS 腿没有自动化测试**（本地没有 localhost
-  的可信证书，硬测只能关掉证书校验，那会顺手把生产代码的校验也测没）。
-  `test/proxy.test.mjs` + `test/proxy-protocols.test.mjs` 覆盖的是握手字节（SOCKS5 地址类型 /
-  RFC 1929 用户名密码子协商 / SOCKS4a 的 userid + 域名）、认证头、错误映射、multipart
-  序列化、流式读取、绝对 URI 语义；`test/proxy-pool.test.mjs` 覆盖列表解析、探活排序、
-  稳定分配、冷却顺延、打码。
-  **上真代理前建议手工冒烟一次**（`DEEPSEEK_PROXY=... npm start` + 一次对话）。
+- **`https://` 代理的本地验证需要可信证书**：本地自签会被（正确地）拒绝，所以
+  `npm run verify:proxy` 默认跳过这一项，要验证请用
+  `--https-proxy https://user:pass@host:port` 指向你自己的 https 代理。
+  其余五种写法在真实上游上端到端跑通（隧道 + TLS，见下）。
 - **踩过的坑（测试抓到的）**：`new URL('https://host/x').port` 是**空串**（443 是默认端口），
   直接拼会得到 `CONNECT host: HTTP/1.1` 这种畸形请求 —— 代理直接断连，
   而错误只说"代理不可用"。`TunnelAgent` 里显式归一化成 `{host, port}`。
+
+#### 验证：`npm run verify:proxy`
+
+单测只验握手字节与分配逻辑，**不联网**；`scripts/verify-proxy.mjs` 验「真的能走通」，
+需要真实网络与真实代理进程（按 §14.1 的规矩，这类验证放脚本，不进 `npm test`）：
+
+| 段 | 检查什么 |
+|---|---|
+| protocols | 起真实的本地代理（CONNECT 隧道 / SOCKS4 / SOCKS5），对**真实上游**发一个 `GET /`：拿到 HTTP 状态即说明代理握手 + 隧道 + TLS 全通（不碰任何 API，不消耗额度） |
+| failures | 代理端口没人监听、SOCKS5 认证失败、CONNECT 407 —— 错误必须可读且带代理地址 |
+| pool | 起真服务进程 + 两个真 SOCKS5 出口：池子探活出 2 个 → 两个账号分到不同出口 → 两个请求都成功 → **杀掉一个出口后请求仍成功**（冷却 + 换号）→ 写 `settings.json` 重启后配置生效 |
+
+实测（2026-12，目标 `chat.deepseek.com`）：5 种协议各 HTTP 200 / 90–150ms；18 项检查全过。
 
 #### 观测点
 
@@ -924,6 +941,9 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 | `AccountPool.status()` 的 `proxy` | 每个号当前的出口（**打码**，`http://***@host:port`） |
 | `GET /healthz` 的 `accounts[].proxy` | 同上 |
 | `GET /admin/api/accounts` 的 `saved[].proxy` / `proxies[]` | 已保存的出口（打码）+ 编辑框初始内容 |
+| `GET /admin/api/accounts` 的 `proxyPool` | 池子状态：`healthy` / `candidates` / `cooling` / `lastRefreshAt` / `lastError` / `proxies[]`（打码） |
+| `POST /admin/api/accounts/proxy-pool/refresh` | 立即刷新池子（控制台「立即刷新」按钮）；没配来源时返回 400 并说明怎么配 |
+| 控制台「账号」页「出口代理池」卡片 | 可用数 / 候选数 / 冷却数 / 上次刷新 / 部分来源失败原因 / 打码后的出口列表 |
 | 日志 `账号池已加载 N 个 token（M 个配了独立出口代理）` | 启动时一眼看出代理有没有生效 |
 | 日志 `账号 #N 的代理配置无效，按直连处理：…` | 代理写错时**不阻断启动**，只降级 + warn |
 
@@ -1475,6 +1495,7 @@ ApiError(status, message, {type, code, param})
 | POST | `/admin/api/accounts` | `{tokens, mode: append/replace}` → 写 `data/auth.json` |
 | POST | `/admin/api/accounts/verify` | 逐条校验**刚粘贴的 token**（**会真的发一条最短消息**）；同一时间只允许一批 |
 | POST | `/admin/api/accounts/probe` | 立即复检**运行中的号池**（不消耗消息额度，见 §6.6）；`probeRunning` 串行；返回 `{ok, probed, ms, results}` |
+| POST | `/admin/api/accounts/proxy-pool/refresh` | 立即刷新**出口代理池**（重新拉列表 + 探活，见 §6.7）；没配来源时 400 并提示怎么配 |
 | POST | `/admin/api/accounts/remove` | `{index}`（1 起）；不允许删到空 |
 | GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 56 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`/`dotenv`（见 §13.1、§14.8） |
 | POST | `/admin/api/config/import-env` | 把 `.env` 里「网页也能改」的项搬进 `settings.json`（只增不改，见 §13.1） |
