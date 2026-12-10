@@ -1,14 +1,32 @@
-import { useCallback, useEffect, useState } from 'react';
-import { setTheme } from 'mdui';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { setTheme } from 'mdui/functions/setTheme.js';
 
 import { getApiKey, setApiKey, setUnauthorizedHandler } from './api.js';
-import { Btn, IconBtn, ListItem, TextField, toast } from './ui.jsx';
-import Overview from './pages/Overview.jsx';
-import Accounts from './pages/Accounts.jsx';
-import Playground from './pages/Playground.jsx';
-import Logs from './pages/Logs.jsx';
-import Settings from './pages/Settings.jsx';
-import Docs from './pages/Docs.jsx';
+import { Btn, IconBtn, ListItem, toast } from './ui.jsx';
+
+/**
+ * 页面按需加载。
+ *
+ * 原来 6 个页面都是静态 import，首屏要把「文档」「测试」这些用户可能根本
+ * 不会打开的页面一起下载、解析。改成 lazy 后首屏只需要「概览」那一个 chunk，
+ * 点其他页面时再取——控制台是本地/内网访问，单个 chunk 几十 KB，切换几乎无感。
+ */
+const Overview = lazy(() => import('./pages/Overview.jsx'));
+const Accounts = lazy(() => import('./pages/Accounts.jsx'));
+const Playground = lazy(() => import('./pages/Playground.jsx'));
+const Logs = lazy(() => import('./pages/Logs.jsx'));
+const Settings = lazy(() => import('./pages/Settings.jsx'));
+const Docs = lazy(() => import('./pages/Docs.jsx'));
+
+/**
+ * 「需要 API Key」弹窗也是懒加载的。
+ *
+ * 它内含 TextField，会连带拉进 mdui 的表单组件（gzip 约 15 KB）。
+ * 而这个弹窗只在「服务端配了 API_KEY 且本机没存过」时出现，
+ * 属于极少触发的分支 —— 不该让所有人替它付首屏代价。
+ * 见 ./KeyDialog.jsx 的说明。
+ */
+const KeyDialog = lazy(() => import('./KeyDialog.jsx'));
 
 const PAGES = [
   { id: 'overview', label: '概览', icon: 'dashboard', hint: '服务状态、账号池、最近日志' },
@@ -89,18 +107,18 @@ export default function App({ initialTheme = 'auto' }) {
     setThemeState((prev) => THEME_ORDER[(THEME_ORDER.indexOf(prev) + 1) % THEME_ORDER.length]);
   };
 
-  const saveKey = () => {
-    setApiKey(keyDraft.trim());
+  // draft 现在由 KeyDialog 自己持有，保存时把值传回来
+  const saveKey = (value) => {
+    setApiKey(String(value ?? '').trim());
     setKeyDialogOpen(false);
-    setRefreshKey((value) => value + 1);
+    setRefreshKey((count) => count + 1);
     toast('API Key 已保存');
   };
 
   const clearKey = () => {
     setApiKey('');
-    setKeyDraft('');
     setKeyDialogOpen(false);
-    setRefreshKey((value) => value + 1);
+    setRefreshKey((count) => count + 1);
     toast('已清除本机保存的 API Key');
   };
 
@@ -153,15 +171,18 @@ export default function App({ initialTheme = 'auto' }) {
         </aside>
 
         <main className="main">
-          <Page
-            key={`${page}-${refreshKey}`}
-            navigate={setPage}
-            hasToken={hasToken}
-            onConfigured={() => {
-              setHasToken(true);
-              setPage('overview');
-            }}
-          />
+          {/* 懒加载页面的加载态：保持高度占位，避免切换时布局跳动 */}
+          <Suspense fallback={<div className="page"><div className="loading-bar" /></div>}>
+            <Page
+              key={`${page}-${refreshKey}`}
+              navigate={setPage}
+              hasToken={hasToken}
+              onConfigured={() => {
+                setHasToken(true);
+                setPage('overview');
+              }}
+            />
+          </Suspense>
           <div className="footer-note">
             cz-dsapi · 控制台跑在同一个 Node 进程里 · 接口文档见「文档」页
           </div>
@@ -169,36 +190,14 @@ export default function App({ initialTheme = 'auto' }) {
       </div>
 
       {keyDialogOpen ? (
-        <div className="dialog-backdrop" onClick={() => setKeyDialogOpen(false)}>
-          <div className="dialog-card" onClick={(event) => event.stopPropagation()}>
-            <h2>需要 API Key</h2>
-            <p className="muted">
-              服务端配置了 <code>API_KEY</code>，后台接口需要带上同一个 key 才能访问。
-              输入一次后会保存在本机浏览器的 localStorage 里（key 在项目根目录的 .env，或控制台「设置」页里改）。
-            </p>
-            <TextField
-              label="API Key"
-              type="password"
-              togglePassword
-              value={keyDraft}
-              onChange={setKeyDraft}
-              autosize
-            />
-            <div className="row" style={{ justifyContent: 'flex-end' }}>
-              {getApiKey() ? (
-                <Btn variant="text" onClick={clearKey}>
-                  清除已保存的 Key
-                </Btn>
-              ) : null}
-              <Btn variant="text" onClick={() => setKeyDialogOpen(false)}>
-                取消
-              </Btn>
-              <Btn variant="filled" onClick={saveKey}>
-                保存并重试
-              </Btn>
-            </div>
-          </div>
-        </div>
+        <Suspense fallback={null}>
+          <KeyDialog
+            initialValue={keyDraft}
+            onSave={saveKey}
+            onClear={clearKey}
+            onClose={() => setKeyDialogOpen(false)}
+          />
+        </Suspense>
       ) : null}
     </div>
   );

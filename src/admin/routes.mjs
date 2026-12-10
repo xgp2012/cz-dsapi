@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 
 import { ApiError } from '../errors.mjs';
 import { escapeHtml, readJsonBody, requireApiKey, sendHtml, sendJson } from '../http.mjs';
+import { acceptsGzip, planFor } from './static-compress.mjs';
 import { loadTokens, maskToken, normalizeUserToken, saveTokens } from '../auth.mjs';
 import { createEngine } from '../engine.mjs';
 import { modelsResponse } from '../openai/response.mjs';
@@ -144,6 +145,16 @@ const ENV_SCHEMA = [
   { key: 'BROWSER_CAPTURE', group: '浏览器引擎', label: '抓取原始流', type: 'boolean', help: '用模型原始输出当权威文本；关掉退回纯 DOM 提取（可能丢工具调用）' },
   { key: 'BROWSER_CAPTURE_WAIT_MS', group: '浏览器引擎', label: '原始流收尾等待（毫秒）', type: 'number', min: 0 },
 ];
+
+/**
+ * 配置项总数 —— 单一事实来源。
+ *
+ * README / DEVELOPMENT.md / docker-compose.yml / Settings.jsx 里写死的"N 项"
+ * 已经落后过两次（schema 加到 51 项时 mapping 还停在 19 项；加到 52 项时
+ * 四份文档还一起写着 51 项）。所以这里导出一个派生值，
+ * `test/admin-settings.test.mjs` 拿它去比对文档里的数字，谁再漏改测试就会红。
+ */
+export const ENV_SCHEMA_SIZE = ENV_SCHEMA.length;
 
 const STATIC_MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -858,18 +869,51 @@ export function createAdminHandler({ config, logger, web, server }) {
     }
     if (!stat.isFile()) return sendHtml(res, 503, buildMissingPage());
     const ext = path.extname(file).toLowerCase();
-    res.writeHead(200, {
+
+    /*
+     * 缓存策略按「文件名是否带内容 hash」分两类：
+     *
+     *   - /admin/assets/index-DmoeyCpn.js 这类是 Vite 产物，名字里的 hash 就是内容指纹。
+     *     内容一变文件名就变，所以可以放心让浏览器**一年内不再询问**（immutable）。
+     *     这能省掉每次打开控制台的一堆 304 往返。
+     *   - index.html 例外：它必须每次都回来问一声，否则前端一发版，
+     *     用户手里缓存的旧 html 还会去引用已经删掉的老 chunk，页面直接白屏。
+     */
+    const hashed = /-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$/.test(path.basename(file));
+    const cacheControl =
+      ext === '.html'
+        ? 'no-cache'
+        : hashed
+          ? 'public, max-age=31536000, immutable'
+          : 'public, max-age=3600';
+
+    const plan = planFor(file, ext, stat.size, stat.mtimeMs, acceptsGzip(req));
+
+    const headers = {
       'Content-Type': STATIC_MIME[ext] || 'application/octet-stream',
-      'Content-Length': stat.size,
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600',
-    });
-    // 流式发送：原来每次请求都把整个文件（主 JS 约 588KB）读进内存，
-    // 并发访问后台时内存峰值随并发线性增长；流式只占一个小缓冲区。
+      'Content-Length': plan.length,
+      'Cache-Control': cacheControl,
+      'X-Content-Type-Options': 'nosniff',
+    };
+    if (plan.encoding) {
+      headers['Content-Encoding'] = plan.encoding;
+      // 同一 URL 对不同 Accept-Encoding 有不同表示，必须声明，
+      // 否则中间缓存/代理可能把压缩版本发给不支持它的客户端。
+      headers.Vary = 'Accept-Encoding';
+    }
+
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') {
       res.end();
       return;
     }
-    fs.createReadStream(file).on('error', () => {
+    if (plan.body) {
+      // 压缩产物本来就常驻内存，直接发
+      res.end(plan.body);
+      return;
+    }
+    // 未压缩路径保持流式：不把整个大文件读进内存
+    fs.createReadStream(plan.stream).on('error', () => {
       if (!res.headersSent) sendHtml(res, 503, buildMissingPage());
       else res.end();
     }).pipe(res);

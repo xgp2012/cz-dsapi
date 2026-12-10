@@ -78,3 +78,42 @@ test('空值 = 恢复默认（从设置文件里删掉该键）', () => {
     '空串必须删除键、回落到环境变量，否则用户永远无法「恢复默认」',
   );
 });
+
+/**
+ * 文档里的"N 项"必须等于 ENV_SCHEMA 的真实长度。
+ *
+ * 这个数字已经落后过两次：schema 加到 52 项时，README / DEVELOPMENT.md /
+ * docker-compose.yml / Settings.jsx 四份文件还一起写着 51 项 —— 四处都没有
+ * 交叉校验，所以谁也没发现。加条目是很频繁的操作，靠人记必然再错一次，
+ * 因此把"文档说法"本身变成被断言的对象。
+ */
+test('文档里写的配置项数与 ENV_SCHEMA_SIZE 一致', async () => {
+  const { ENV_SCHEMA_SIZE } = await import('../src/admin/routes.mjs');
+  assert.ok(Number.isInteger(ENV_SCHEMA_SIZE) && ENV_SCHEMA_SIZE > 0);
+
+  // [文件, 用于定位该项数的正则（捕获组 1 必须是数字）]
+  const claims = [
+    ['README.md', /`data\/settings\.json`（(\d+) 项，重启后生效）/],
+    ['README.md', /浏览器参数等共 \*\*(\d+) 项\*\*/],
+    ['docs/DEVELOPMENT.md', /`ENV_SCHEMA` (\d+) 项白名单/],
+    ['docs/DEVELOPMENT.md', /配置页现在覆盖 \*\*(\d+) 项\*\*/],
+    ['docker-compose.yml', /浏览器参数…共 (\d+) 项/],
+    ['web/src/pages/Settings.jsx', /(\d+) 项平铺成一列太难找/],
+  ];
+
+  const root = path.join(import.meta.dirname, '..');
+  const stale = [];
+  for (const [file, pattern] of claims) {
+    const src = fs.readFileSync(path.join(root, file), 'utf8');
+    const m = pattern.exec(src);
+    if (!m) {
+      stale.push(`${file}: 找不到项数声明（正则已过时？${pattern}）`);
+      continue;
+    }
+    if (Number(m[1]) !== ENV_SCHEMA_SIZE) {
+      stale.push(`${file}: 文档写 ${m[1]} 项，实际 ${ENV_SCHEMA_SIZE} 项`);
+    }
+  }
+
+  assert.deepEqual(stale, [], `配置项数文档不一致：\n  ${stale.join('\n  ')}`);
+});

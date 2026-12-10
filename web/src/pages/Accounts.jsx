@@ -9,13 +9,12 @@ import {
   Empty,
   ErrorBanner,
   IconBtn,
-  Select,
-  TextField,
   askConfirm,
   formatMs,
   notify,
   toast,
 } from '../ui.jsx';
+import { Select, TextField } from '../ui-form.jsx';
 
 const MODE_OPTIONS = [
   { value: 'append', label: '追加到现有号池' },

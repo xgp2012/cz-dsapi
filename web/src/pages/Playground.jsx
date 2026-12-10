@@ -6,13 +6,11 @@ import {
   Card,
   Chip,
   ErrorBanner,
-  Select,
-  TextField,
-  Toggle,
   formatMs,
   notify,
   toast,
 } from '../ui.jsx';
+import { Select, TextField, Toggle } from '../ui-form.jsx';
 
 export default function Playground() {
   const [models, setModels] = useState(['deepseek-flash']);

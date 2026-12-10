@@ -1,9 +1,15 @@
-/* Material Icons（本地字体，离线可用） */
+/* Material Icons（本地字体，离线可用）
+ *
+ * 用子集字体而不是完整的 348KB 版本：本项目只用到 27 个图标，裁出来只有 5KB。
+ * 由 `python scripts/subset-icons.py` 生成，改图标列表后要重新跑（见该脚本注释）。
+ * 字体靠 rlig 连字把 "content_copy" 这类名字渲染成单个字形，
+ * 所以子集里必须同时保留输入字符和目标字形 —— 只用 glyph 子集化会静默退化成文字。 */
 @font-face {
   font-family: 'Material Icons';
   font-style: normal;
   font-weight: 400;
-  src: url('./assets/material-icons.ttf') format('truetype');
+  font-display: block;
+  src: url('./assets/icons-subset.ttf') format('truetype');
 }
 
 :root {

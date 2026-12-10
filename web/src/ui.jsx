@@ -3,7 +3,9 @@
  * 这里统一用 ref + addEventListener 包一层，页面代码只写普通回调。
  */
 import { useEffect, useRef } from 'react';
-import { alert, confirm, snackbar } from 'mdui';
+import { alert } from 'mdui/functions/alert.js';
+import { confirm } from 'mdui/functions/confirm.js';
+import { snackbar } from 'mdui/functions/snackbar.js';
 
 export function useEventListener(ref, type, handler) {
   useEffect(() => {
@@ -89,75 +91,12 @@ export function IconBtn({ icon, onClick, title, disabled, style, variant }) {
   );
 }
 
-export function TextField({
-  value,
-  onChange,
-  label,
-  placeholder,
-  helper,
-  rows,
-  autosize,
-  minRows,
-  maxRows,
-  type = 'text',
-  variant = 'outlined',
-  disabled,
-  togglePassword,
-  inputMode,
-  style,
-  className,
-}) {
-  const ref = useRef(null);
-  useProperty(ref, 'value', value ?? '', [value]);
-  useEventListener(ref, 'input', (event) => onChange?.(event.target.value));
-  return (
-    <mdui-text-field
-      ref={ref}
-      label={label}
-      placeholder={placeholder}
-      helper={helper}
-      rows={rows}
-      autosize={autosize ? '' : undefined}
-      minRows={minRows}
-      maxRows={maxRows}
-      type={type}
-      variant={variant}
-      disabled={disabled || undefined}
-      togglePassword={togglePassword || undefined}
-      inputMode={inputMode}
-      style={style}
-      className={className}
-    />
-  );
-}
-
-export function Select({ value, onChange, label, options, disabled, style, className }) {
-  const ref = useRef(null);
-  useProperty(ref, 'value', value, [value]);
-  useEventListener(ref, 'change', () => onChange?.(ref.current.value));
-  return (
-    <mdui-select
-      ref={ref}
-      label={label}
-      disabled={disabled || undefined}
-      style={style}
-      className={className}
-    >
-      {options.map((option) => (
-        <mdui-menu-item key={option.value} value={option.value}>
-          {option.label}
-        </mdui-menu-item>
-      ))}
-    </mdui-select>
-  );
-}
-
-export function Toggle({ checked, onChange, disabled, style, className }) {
-  const ref = useRef(null);
-  useProperty(ref, 'checked', Boolean(checked), [checked]);
-  useEventListener(ref, 'change', () => onChange?.(ref.current.checked));
-  return <mdui-switch ref={ref} disabled={disabled || undefined} style={style} className={className} />;
-}
+/*
+ * 表单控件（TextField / Select / Toggle）**不在这里**。
+ * 它们依赖 mdui 的 text-field / select / menu-item / switch 四个大组件，
+ * 而首屏不需要表单；留在这个文件里会因为本文件被所有页面 import 而进主 chunk。
+ * 见 ./ui-form.jsx 顶部的说明。
+ */
 
 export function ListItem({ icon, endIcon, active, onClick, children, href, target }) {
   const ref = useRef(null);

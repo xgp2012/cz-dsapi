@@ -24,7 +24,15 @@
     "exe": "node scripts/build-exe.mjs",
     "admin:install": "npm --prefix web install",
     "admin:build": "npm --prefix web run build",
-    "admin:dev": "npm --prefix web run dev"
+    "admin:dev": "npm --prefix web run dev",
+    "icons:build": "node scripts/build-icons.mjs",
+    "icons:verify": "node scripts/verify-icons.mjs",
+    "check:frontend": "node scripts/check-frontend.mjs",
+    "check:frontend:selftest": "node scripts/test-check-frontend.mjs",
+    "admin:verify": "node scripts/verify-admin.mjs",
+    "admin:verify:key": "node scripts/verify-key-dialog.mjs",
+    "admin:measure": "node scripts/measure-admin-load.mjs",
+    "admin:timeline": "node scripts/measure-timeline.mjs"
   },
   "dependencies": {
     "playwright": "^1.49.1"

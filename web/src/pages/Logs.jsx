@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { adminApi } from '../api.js';
-import { Btn, Card, ErrorBanner, Select, TextField, Toggle, toast } from '../ui.jsx';
+import { Btn, Card, ErrorBanner, toast } from '../ui.jsx';
+import { Select, TextField, Toggle } from '../ui-form.jsx';
 
 const LEVEL_OPTIONS = [
   { value: 'all', label: '全部级别' },

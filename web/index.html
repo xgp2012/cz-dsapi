@@ -4,10 +4,132 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#6750a4" />
+    <!-- 私有控制台：不让搜索引擎收录，也不发 Referer 出去 -->
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="referrer" content="no-referrer" />
     <title>cz-dsapi 控制台</title>
+    <style>
+      /* ---- 首屏骨架 ----
+         体积最大的 chunk 是 mdui + React，下载解析期间页面原本是纯白，
+         看起来像卡死。这里用内联样式先画出顶栏和侧边栏轮廓，
+         React 挂载后 #root 里的内容直接替换掉它，用户看到的是「布局先出来、
+         内容再填进去」，而不是白屏 → 突然完整。
+         注意：这段样式必须内联，不能等 CSS 文件加载。 */
+      /* 颜色取自 mdui 的 --mdui-color-surface-light/dark
+         （254,247,255 / 20,18,24），保证骨架和真实界面同色，切换时不跳。 */
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: #fef7ff;
+        color: #1c1b1f;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, 'Noto Sans SC',
+          'PingFang SC', sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        html,
+        body {
+          background: #141218;
+          color: #e6e0e9;
+        }
+      }
+      #boot {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+      }
+      #boot .boot-bar {
+        height: 64px;
+        display: flex;
+        align-items: center;
+        padding: 0 20px;
+        font-weight: 600;
+        border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+      }
+      #boot .boot-body {
+        display: flex;
+        flex: 1;
+        min-height: 0;
+      }
+      #boot .boot-side {
+        width: 236px;
+        border-right: 1px solid rgba(128, 128, 128, 0.2);
+        padding: 16px;
+        box-sizing: border-box;
+      }
+      #boot .boot-main {
+        flex: 1;
+        padding: 24px;
+        box-sizing: border-box;
+      }
+      /* 骨架条：轻微呼吸动画，表明在加载而不是卡住 */
+      #boot .boot-line {
+        height: 12px;
+        border-radius: 6px;
+        background: currentColor;
+        opacity: 0.08;
+        margin-bottom: 14px;
+        animation: boot-pulse 1.4s ease-in-out infinite;
+      }
+      #boot .boot-line.w40 { width: 40%; }
+      #boot .boot-line.w60 { width: 60%; }
+      #boot .boot-line.w80 { width: 80%; }
+      @keyframes boot-pulse {
+        0%, 100% { opacity: 0.06; }
+        50% { opacity: 0.14; }
+      }
+      /* React 挂载后由 main.jsx 主动移除 #boot（见那里的一行）。
+         用 CSS 兄弟选择器猜是不可靠的：#root 一旦有子元素，
+         (":not(:empty)") 在 React 首次提交前也可能瞬时成立。 */
+      @media (prefers-reduced-motion: reduce) {
+        #boot .boot-line { animation: none; }
+      }
+      /* 暗色：mdui 的 setTheme('dark') 会给 <html> 加这个 class。
+         骨架的背景色要跟着它走，否则暗色用户会看到一闪的浅色。 */
+      html.mdui-theme-dark,
+      html.mdui-theme-dark body {
+        background: #141218;
+        color: #e6e0e9;
+      }
+    </style>
+    <script>
+      /* 在样式表之后、body 绘制之前把主题 class 打上。
+         setTheme() 在 main.jsx 里才调用，那要等整个 mdui 包下载完；
+         等它就会先渲染浅色再跳暗色（FOUC）。这里同步读 localStorage，
+         与 main.jsx 的 THEME_KEY 必须保持一致。 */
+      (function () {
+        try {
+          var saved = localStorage.getItem('cz-dsapi-admin-theme') || 'auto';
+          if (saved !== 'light' && saved !== 'dark' && saved !== 'auto') saved = 'auto';
+          document.documentElement.classList.add('mdui-theme-' + saved);
+        } catch (e) {
+          /* 隐私模式下 localStorage 可能抛错，忽略即可 */
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
+    <div id="boot" aria-hidden="true">
+      <div class="boot-bar">cz-dsapi 控制台</div>
+      <div class="boot-body">
+        <div class="boot-side">
+          <div class="boot-line w80"></div>
+          <div class="boot-line w60"></div>
+          <div class="boot-line w80"></div>
+          <div class="boot-line w60"></div>
+          <div class="boot-line w80"></div>
+        </div>
+        <div class="boot-main">
+          <div class="boot-line w40"></div>
+          <div class="boot-line w60"></div>
+          <div class="boot-line w80"></div>
+        </div>
+      </div>
+    </div>
+    <noscript>
+      <p style="padding: 24px">这个控制台需要启用 JavaScript 才能运行。</p>
+    </noscript>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>
