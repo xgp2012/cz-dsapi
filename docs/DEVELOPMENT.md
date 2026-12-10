@@ -913,10 +913,10 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
   `socks5+http://` 之类）`parseProxy` 直接报错，不假装支持。
 - **TLS 校验保持默认**（`servername` = 目标主机名）。没有提供关闭校验的开关 ——
   代理只应该转发流量，不该成为中间人的理由。
-- **`https://` 代理的本地验证需要可信证书**：本地自签会被（正确地）拒绝，所以
-  `npm run verify:proxy` 默认跳过这一项，要验证请用
-  `--https-proxy https://user:pass@host:port` 指向你自己的 https 代理。
-  其余五种写法在真实上游上端到端跑通（隧道 + TLS，见下）。
+- **`https://` 代理要验证得先有可信证书**：本地自签会被（正确地）拒绝。验证脚本支持
+  `--tls-proxy-ca/cert/key` 指向自签的 CA + 证书，它会带 `NODE_EXTRA_CA_CERTS`
+  **重新执行自己**（Node 只允许在进程启动时注入额外 CA），从而在不给生产代码开
+  「跳过校验」开关的前提下验通这一条。六种写法现在都能端到端验证（见下）。
 - **踩过的坑（测试抓到的）**：`new URL('https://host/x').port` 是**空串**（443 是默认端口），
   直接拼会得到 `CONNECT host: HTTP/1.1` 这种畸形请求 —— 代理直接断连，
   而错误只说"代理不可用"。`TunnelAgent` 里显式归一化成 `{host, port}`。
@@ -928,11 +928,22 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 
 | 段 | 检查什么 |
 |---|---|
-| protocols | 起真实的本地代理（CONNECT 隧道 / SOCKS4 / SOCKS5），对**真实上游**发一个 `GET /`：拿到 HTTP 状态即说明代理握手 + 隧道 + TLS 全通（不碰任何 API，不消耗额度） |
+| protocols | 起真实的本地代理（CONNECT 隧道 / SOCKS4 / SOCKS5 / **TLS 包一层的 CONNECT**），对**真实上游**发一个 `GET /`：拿到 HTTP 状态即说明代理握手 + 隧道 + TLS 全通（不碰任何 API，不消耗额度） |
 | failures | 代理端口没人监听、SOCKS5 认证失败、CONNECT 407 —— 错误必须可读且带代理地址 |
 | pool | 起真服务进程 + 两个真 SOCKS5 出口：池子探活出 2 个 → 两个账号分到不同出口 → 两个请求都成功 → **杀掉一个出口后请求仍成功**（冷却 + 换号）→ 写 `settings.json` 重启后配置生效 |
 
-实测（2026-12，目标 `chat.deepseek.com`）：5 种协议各 HTTP 200 / 90–150ms；18 项检查全过。
+实测（2026-12，目标 `chat.deepseek.com`）：**六种写法各 HTTP 200 / 100–230ms**；默认 18 项全过，
+带 `--tls-proxy-*` 时 20 项全过。
+
+> `https://` 代理的证书怎么来（本机验证用，别提交）：
+>
+> ```bash
+> openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 2 -subj '/CN=test-ca'
+> openssl req -newkey rsa:2048 -nodes -keyout srv.key -out srv.csr -subj '/CN=127.0.0.1'
+> printf 'subjectAltName=IP:127.0.0.1\n' > ext.cnf
+> openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 2 -extfile ext.cnf
+> node scripts/verify-proxy.mjs --tls-proxy-ca ca.pem --tls-proxy-cert srv.pem --tls-proxy-key srv.key
+> ```
 
 #### 观测点
 

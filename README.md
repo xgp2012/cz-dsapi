@@ -460,10 +460,15 @@ DEEPSEEK_PROXIES='socks5://u:p@10.0.0.1:1080,http://10.0.0.2:8080'
 上真代理前建议跑一次端到端验证（需要真实网络，会起真实的本地代理进程，只对上游发一个 `GET /`，不消耗额度）：
 
 ```bash
-npm run verify:proxy                     # 5 种协议 + 失败场景 + 池子端到端，共 18 项
+npm run verify:proxy                     # 6 种协议 + 失败场景 + 池子端到端
 npm run verify:proxy -- --only pool      # 只验池子
-npm run verify:proxy -- --https-proxy https://user:pass@host:port   # 顺带验证 https:// 代理
+npm run verify:proxy -- --https-proxy https://user:pass@host:port   # 用真实 https 代理验
 ```
+
+> `https://` 代理需要「到代理这一段」的证书可信。本地可以用自签 CA 验证（脚本会带
+> `NODE_EXTRA_CA_CERTS` 重新执行自己，不需要在生产代码里开「跳过校验」开关）：
+> `--tls-proxy-ca ca.pem --tls-proxy-cert srv.pem --tls-proxy-key srv.key`，
+> 证书怎么生成见 [docs/DEVELOPMENT.md §6.7](docs/DEVELOPMENT.md)。
 
 ## prompt 拼接顺序
 
