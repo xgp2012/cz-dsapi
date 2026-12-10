@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
 import { PromptTooLongError } from '../errors.mjs';
+import { SPECIAL_TOKENS_HEADER } from './special.mjs';
 
 /**
  * 超长上下文 → 附件注入。
@@ -32,6 +33,30 @@ const DEFAULT_MIN_DIALOG_CHARS = 1500;
 const NAME_PREFIX = 'context-';
 /** 固定长度的占位文件名：先按它算预算，最后换成真实 hash 名，长度不变 */
 const PLACEHOLDER = `${NAME_PREFIX}00000000.txt`;
+
+/**
+ * 正文预算的**隐性下界**：`MAX_PROMPT_CHARS` 低于这个值时，`planOverflow` 对
+ * 任何输入都必然 413（`context_length_exceeded`）。
+ *
+ * 因为预算要先扣掉三样固定的东西：
+ *
+ *   protocol（自带协议提示词，永远留在正文）+ reserve + 附件说明
+ *
+ * 扣完就没有对话空间了，连"最后一段自己超长 → 保留尾部"那条分支都进不去。
+ *
+ * 以前这个下界**只写在文档里、没有任何守卫**（技术债 T2 的残留）：改提示词长度
+ * （§8.2 把它从 2189 涨到 4749 字符）会悄悄把下界一起推高，谁把 MAX_PROMPT_CHARS
+ * 调到 6000 就会得到"所有请求都 413"却看不出原因。现在 `index.mjs` 启动时拿它比一次。
+ *
+ * 注意是**近似值**：附件说明里带段落数，段数越多数字越长（每多一位 +1 字符），
+ * 这里按 1 段算，所以真实下界可能高几个字符 —— 用作"低于它一定坏"的告警阈值够了。
+ */
+export function minimumPromptChars({
+  protocolChars = SPECIAL_TOKENS_HEADER.length,
+  reserve = DEFAULT_RESERVE,
+} = {}) {
+  return protocolChars + reserve + buildNote(PLACEHOLDER, 1).length;
+}
 
 /**
  * @param {string} prompt buildPrompt 生成的完整 prompt

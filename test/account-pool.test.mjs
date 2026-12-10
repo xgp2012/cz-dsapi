@@ -161,6 +161,40 @@ test('并发：release(null) 不炸', () => {
   p.release(undefined);
 });
 
+/*
+ * 钉号路径（附件必须回到上传它的那个账号）用的是 acquire() 而不是 pick()。
+ *
+ * 以前那里直接拿 accounts[i] 用，requests / lastUsedAt / inflight 全漏掉：
+ * 控制台的「请求数 / 最近使用」对这类请求是错的，而 finally 里的 release()
+ * 靠 Math.max(0, …) 兜底才没把 inflight 减成负数。
+ */
+test('acquire：记账语义与 pick 一致（requests / lastUsedAt / inflight）', () => {
+  const p = pool(3);
+  const target = p.accounts[1];
+  const now = Date.now();
+  const got = p.acquire(target, now);
+
+  assert.equal(got, target);
+  assert.equal(target.requests, 1);
+  assert.equal(target.lastUsedAt, now);
+  assert.equal(target.inflight, 1);
+  // 钉号不动游标：轮询公平性不受影响
+  assert.equal(p.cursor, 0);
+  assert.equal(p.status()[1].requests, 1, 'status 上也要能看到这次请求');
+});
+
+test('acquire：成对 release 后 inflight 归零', () => {
+  const p = pool(2);
+  const target = p.accounts[0];
+  p.acquire(target);
+  p.release(target);
+  assert.equal(target.inflight, 0, '钉号路径漏 release 会把账号永久锁死');
+});
+
+test('acquire(null) 返回 null，不炸', () => {
+  assert.equal(pool(1).acquire(null), null);
+});
+
 test('并发：maxInflightPerAccount=0 表示不限制', () => {
   const p = pool(1);
   for (let i = 0; i < 5; i += 1) assert.ok(p.pick(), `第 ${i + 1} 次应该都能取到`);

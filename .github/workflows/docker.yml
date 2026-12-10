@@ -1,7 +1,11 @@
 name: docker
 
-# 只做一件事：把镜像构建好推到 ghcr.io。
-# 不跑测试、不做多架构、不做多余的 lint —— 目标是尽快拿到能用的镜像。
+# 两个 job，并行跑：
+#   test  —— 跑测试（轻量组 + 浏览器组，后者无 Chromium 时自动 skip）
+#   build —— 把镜像构建好推到 ghcr.io
+#
+# 刻意仍然不做的：多架构构建、lint、覆盖率报告 —— 目标是「代码坏了别推镜像」，
+# 而不是把 CI 变成第二套开发环境。
 
 on:
   push:
@@ -14,6 +18,37 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # 测试 job（原技术债 T21：CI 只构建镜像、不跑测试，破坏性改动只要能让
+  # docker build 成功就会被合进来）。
+  #
+  # 两个「不能省」的细节：
+  #   1. **必须 npm run pow:build**：attachment-affinity / direct-failover /
+  #      pow-cache 三个用例用的是真 Go 求解器，缺 bin/ds-pow 是**红**而不是 skip；
+  #   2. **不必装 Chromium**：浏览器用例走 requireBrowser() 自动 skip，
+  #      装了只会白花 1 分钟下载。
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 编译 PoW 求解器
+        run: npm run pow:build
+
+      - name: 跑测试
+        run: npm test
+
   build:
     runs-on: ubuntu-latest
     permissions:

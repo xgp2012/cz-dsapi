@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { buildPrompt } from '../src/prompt/build.mjs';
-import { planOverflow } from '../src/prompt/overflow.mjs';
+import { minimumPromptChars, planOverflow } from '../src/prompt/overflow.mjs';
 import { SPECIAL_TOKENS_HEADER } from '../src/prompt/special.mjs';
 
 const long = (tag, n) => `${tag}：${'x'.repeat(n)}`;
@@ -201,4 +201,43 @@ test('连协议提示词都放不下时报错', () => {
     messages: [{ role: 'user', content: 'x'.repeat(20_000) }],
   });
   assert.throws(() => planOverflow(prompt, { maxChars: 1500 }), /无法保留任何对话内容|超过上限/);
+});
+
+/*
+ * `MAX_PROMPT_CHARS` 的隐性下界（技术债 T2 的残留）。
+ *
+ * 预算要先扣掉「协议提示词 + reserve + 附件说明」，扣完就没有对话空间了。
+ * 以前这个下界只写在文档里：改提示词长度会把它悄悄推高，而把 MAX_PROMPT_CHARS
+ * 调到下界以下的表现是「所有请求都 413」，看起来却像是用户自己的上下文太长。
+ * 现在由 minimumPromptChars() 派生，index.mjs 启动时比一次并告警。
+ */
+test('minimumPromptChars：由协议提示词 + reserve + 附件说明派生，不是硬编码', () => {
+  const floor = minimumPromptChars();
+  assert.ok(
+    floor > SPECIAL_TOKENS_HEADER.length + 1024,
+    `下界 ${floor} 应大于「协议提示词 + reserve」，否则推导漏了附件说明`,
+  );
+  // 提示词变长，下界必须跟着变长 —— 写死 6312 就会在下次改提示词时失准
+  assert.equal(minimumPromptChars({ protocolChars: SPECIAL_TOKENS_HEADER.length + 100 }), floor + 100);
+});
+
+test('低于下界时任何输入都必然 413（这正是启动告警要挡住的情况）', () => {
+  const floor = minimumPromptChars();
+  const { prompt } = buildPrompt({ messages: [{ role: 'user', content: 'x'.repeat(3000) }] });
+  assert.ok(prompt.length > floor, '用例前提：prompt 必须超过下界，否则根本进不了拆分逻辑');
+  assert.throws(
+    () => planOverflow(prompt, { maxChars: floor - 1 }),
+    (err) => {
+      assert.equal(err.status, 413);
+      return true;
+    },
+  );
+});
+
+test('略高于下界时能正常工作（下界没有被高估）', () => {
+  const floor = minimumPromptChars();
+  const { prompt } = buildPrompt({ messages: [{ role: 'user', content: 'x'.repeat(6000) }] });
+  const plan = planOverflow(prompt, { maxChars: floor + 3000 });
+  assert.ok(plan.attachment, '应该正常拆出附件，而不是报错');
+  assert.ok(plan.prompt.length <= floor + 3000, `正文超限: ${plan.prompt.length}`);
 });

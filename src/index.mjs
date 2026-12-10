@@ -5,9 +5,25 @@ import { createLogger } from './logger.mjs';
 import { createEngine } from './engine.mjs';
 import { createServer } from './server.mjs';
 import { createAccountMonitor } from './account-monitor.mjs';
+import { minimumPromptChars } from './prompt/overflow.mjs';
 
 const config = loadConfig();
 const logger = createLogger(config.logLevel);
+
+/**
+ * `MAX_PROMPT_CHARS` 有一个隐性下界：自带协议提示词 + reserve + 附件说明已经占满
+ * 预算，再往下调就是"所有请求都 413"，而报错看起来像是用户自己的上下文太长。
+ * 这个下界随提示词长度浮动，所以在这里比一次 —— 不拦启动（可能只是临时调小做实验），
+ * 但必须在日志里说清楚，否则排查起来毫无线索（技术债 T2 的残留）。
+ */
+const promptFloor = minimumPromptChars();
+if (config.runtime.maxPromptChars < promptFloor) {
+  logger.warn(
+    `MAX_PROMPT_CHARS=${config.runtime.maxPromptChars} 低于可用下界 ${promptFloor}：` +
+      '协议提示词 + reserve + 附件说明已占满预算，所有对话请求都会返回 413 context_length_exceeded。',
+  );
+  logger.warn('  改回 100000 附近即可；要压低下界请先精简 src/prompt/special.mjs 的提示词。');
+}
 
 /**
  * 引擎创建失败基本都是**配置没做完**（缺 token / 缺 PoW 求解器），

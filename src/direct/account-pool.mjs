@@ -161,7 +161,26 @@ export class AccountPool {
   }
 
   /**
-   * 归还一个账号（请求结束时调用，与 pick 成对）。
+   * 取一个**指定**账号（附件钉号时用），记账语义与 `pick()` 完全一致。
+   *
+   * 与 `pick()` 的区别只有两条：不检查冷却 / 在途上限，也不动轮询游标 ——
+   * 调用方（`DirectEngine#chat`）已经确认过这个号可用，而且**必须**用它
+   * （附件是账号私有的，换号会静默丢附件）。
+   *
+   * 但仍然要记账：以前钉号路径直接拿 `accounts[i]` 用，`requests` / `lastUsedAt` /
+   * `inflight` 全都漏掉，控制台的"请求数 / 最近使用"对这类请求是错的，
+   * 而且 `finally` 里的 `release()` 配不上对（靠 `Math.max(0, …)` 兜底才没炸）。
+   */
+  acquire(account, now = Date.now()) {
+    if (!account) return null;
+    account.lastUsedAt = now;
+    account.requests += 1;
+    account.inflight += 1;
+    return account;
+  }
+
+  /**
+   * 归还一个账号（请求结束时调用，与 pick / acquire 成对）。
    * 必须在 finally 里调，否则 inflight 只增不减，最终把账号永久锁死。
    */
   release(account) {

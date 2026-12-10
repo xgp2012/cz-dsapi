@@ -13,5 +13,9 @@ bin/
 dist/
 .build-exe/
 
+# 发布包（npm run package / exe 的 zip，几十 MB 的二进制，绝不入库）
+cz-dsapi.zip
+cz-dsapi-optimized.zip
+
 # Docker 构建上下文外的临时文件
 *.tar

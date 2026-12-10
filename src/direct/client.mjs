@@ -304,11 +304,16 @@ export class DirectEngine {
         // 带 ref_file_ids 时必须回到上传它们的那个账号：附件是账号私有的，
         // 换号会让附件静默丢失（模型读不到内容，只看到"已上传"的说明）。
         // 但那个号正在冷却时不要强行钉住 —— 宁可回退到轮询，也不要干等一个坏号。
+        //
+        // 钉号走 pool.acquire() 而不是直接拿 accounts[i]：这条路径同样要记
+        // requests / lastUsedAt / inflight，否则控制台的统计漏掉它，
+        // 下面 finally 里的 release() 也配不上对。
         const pinned =
           fileOwnerIndex !== null && fileOwnerIndex !== undefined
             ? this.pool.accounts[fileOwnerIndex] ?? null
             : null;
-        const account = pinned && pinned.cooldownUntil <= now ? pinned : this.pool.pick(now);
+        const account =
+          pinned && pinned.cooldownUntil <= now ? this.pool.acquire(pinned, now) : this.pool.pick(now);
         if (!account) {
           const wait = this.pool.nextAvailableAt() - now;
           if (wait > maxCooldownWaitMs) {
