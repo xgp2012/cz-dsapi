@@ -1292,7 +1292,8 @@ ApiError(status, message, {type, code, param})
 | POST | `/admin/api/accounts/verify` | 逐条校验**刚粘贴的 token**（**会真的发一条最短消息**）；同一时间只允许一批 |
 | POST | `/admin/api/accounts/probe` | 立即复检**运行中的号池**（不消耗消息额度，见 §6.6）；`probeRunning` 串行；返回 `{ok, probed, ms, results}` |
 | POST | `/admin/api/accounts/remove` | `{index}`（1 起）；不允许删到空 |
-| GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 52 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`（见 §14.8） |
+| GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 52 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`/`dotenv`（见 §13.1、§14.8） |
+| POST | `/admin/api/config/import-env` | 把 `.env` 里「网页也能改」的项搬进 `settings.json`（只增不改，见 §13.1） |
 | GET | `/admin/api/logs?lines=` | 读 `data/server.log` 尾部（最多 512KB，clamp 50–5000） |
 | POST | `/admin/api/restart` | 分两种形态：源码 → `spawn(node, server-ctl restart)`；打包 exe → 自行重启（见下） |
 
@@ -1432,9 +1433,35 @@ ApiError(status, message, {type, code, param})
 
 ## 13. 配置系统
 
+**配置的唯一权威是控制台「设置」页**（写 `data/settings.json`）。`.env` 是可选的历史入口，
+只剩三种用途：首次启动引导（token / 端口 / 数据目录）、无人值守部署（由 compose / systemd 注入）、
+以及路径类键（`DATA_DIR` / `POW_BIN` / `CHROMIUM_EXECUTABLE` / `CHROMIUM_DEPS_DIR` / `CZDSAPI_ROOT`
+—— 它们决定「程序在哪、数据在哪」，改错会让服务起不来，所以刻意不放进网页）。
+
 - `.env` 由 `loadConfig()` 在启动时读入并注入 `process.env`，**不覆盖已有变量**；
 - 全部有默认值，只有 token 必需；
 - 完整清单见 `.env.example` 和 `src/config.mjs`。
+
+### 13.1 `.env` 的迁移路径（`src/env-migration.mjs`）
+
+`.env` 与 `settings.json` 并存会带来两种很难自证的状态：「改了 `.env` 没反应」（被网页设置盖住）、
+「页面显示的值跟我写的不一样」。所以提供一条明确的迁移路径，而不是让用户自己猜：
+
+| 入口 | 行为 |
+|---|---|
+| 启动日志 | `.env` 里有网页也能改的项时打 warn，列出键名并指路（**不自动迁移**：启动时改用户文件太激进，容器里还可能只读） |
+| `GET /admin/api/config` 的 `dotenv` 字段 | 只读报告：`{ file, exists, importable[], skipped[{key,reason}] }`，供设置页显示 |
+| `POST /admin/api/config/import-env` | 把 `importable` 写进 `settings.json`（**只增不改**），返回 `imported[]` / `skipped[]` / `restartRequired` |
+| 设置页横幅 | 有可迁移项时显示「从 .env 导入（N 项）」，点完提示重启 |
+
+三条硬规则（`test/env-migration.test.mjs` 锁住）：
+
+1. **只增不改**：网页设置里已有的键不覆盖 —— 迁移是「搬家」，不是「回滚用户的改动」；
+2. **路径类 / token 不搬**：前者会让 `settings.json` 指错位置（甚至读不到自己），后者在「账号」页管理；
+3. **坏值不搬**：`WARMUP=yes-please` 这种搬过去只会在下次启动时变成一个错误的生效值，
+   留在 `.env` 里、在页面上说明「这项没搬，因为…」更安全。
+
+> 布尔值会归一化（`1` / `yes` / `on` → `true`），数字与 `select` 会按 schema 校验范围与候选值。
 
 | 组 | 变量（默认值） |
 |---|---|
@@ -1473,6 +1500,7 @@ ApiError(status, message, {type, code, param})
 | 直连 PoW 池 | `pow-cache.test.mjs` | 纯函数部分无依赖；「池行为」两条起**本地假上游 + 真实 `bin/ds-pow`**（黑盒验证过期件丢弃与预解复用） |
 | 账号探活 | `account-probe.test.mjs` | **无网络**：只测 `AccountPool` 的候选/恢复语义与 `classifyProbeFailure` 分级，不真的探上游（见 §6.6） |
 | 设置持久化 | `settings-store.test.mjs`（读/写/损坏容错/原子性/优先级叠加）、`admin-settings.test.mjs`（schema 与 mapping 的一致性守卫） | 无网络；用临时目录，不碰真实 `data/`（见 §14.8） |
+| `.env` 迁移 | `env-migration.test.mjs`（只挑网页可改项 / 不覆盖已有 / 路径类与 token 不搬 / 坏值不搬 / 只增不改） | 无网络；临时目录 + 内存里的 schema，不读写真实 `.env`（见 §13.1） |
 | 容器适配 | `container.test.mjs` | 无网络；验证本地时间戳、只读判定、关闭超时 < 10s 宽限 |
 | 进程与配置 | `setup.test.mjs`（首次配置引导、`.env` 解析/写回）、`restart.test.mjs`（重启语义与 `detectRuntimeMode` 三形态判定） | 无网络；`restart` 只断言判定逻辑，不真的重启进程 |
 | 端到端 | `scripts/smoke.mjs` | **真实账号**（会消耗额度） |
@@ -1854,6 +1882,10 @@ runtime  node:22-bookworm-slim   apt 运行时库 + 生产依赖 + chromium-head
 
 **优先级：网页设置 > 环境变量 > `.env` > 内置默认值。**
 
+> `.env` 现在只是可选的历史入口：启动时若发现里面还有「网页也能改」的项会打 warn，
+> 设置页也会出现「从 .env 导入（N 项）」按钮，点一下就把它们搬进 `settings.json`
+> （只增不改）。迁移规则与边界见 §13.1。
+
 这个顺序是刻意与旧行为相反的。若环境变量优先，compose 里写过的键在网页上改了
 永远不生效，页面还显示「已保存」—— 静默失败比直接报错更糟。
 
@@ -2076,7 +2108,7 @@ curl -s -H "Authorization: Bearer <token>" \
 | ~~T17~~ | ~~探活的 `INVALID_TOKEN` 判定偏保守（见 §6.6）：上游这个错误不带 401/403，被归到 `unknown`，不会立即判死~~ | **已修复**（随上游 `fix/dbd0406` 一起）：新增 `isAuthInvalidMessage()`，`#createSession` / `#run` / `#uploadFile` / `#fetchChallenge` 四处都认 HTTP 200 + `INVALID_TOKEN`，统一抛 `AuthExpiredError`；探活走 `#createSession`，于是自动被判成 `auth` 并立即停用 | 文案识别刻意只认精确值（`INVALID_TOKEN` 等 5 个），不认「Authorization Failed (invalid token)」这类模糊文案 —— `authFailed` 一旦置位不会自愈，误判会把好号锁 24h |
 | T18 | 探活只覆盖**直连引擎**；browser 引擎单 token、无号池，`supported()` 直接返回 false | browser 引擎下 token 失效仍然只能人工重启 | 要先给 browser 引擎做多账号（T10），探活才有意义；两者应该一起做 |
 | T19 | 配置项改动后**必须重启**才生效，没有热重载 | 改并发、超时这类「其实可以热切」的项也要中断正在进行的对话 | 大部分配置在请求路径上是读取即用，做热重载可行但要逐项确认哪些真的安全；`restartKeys` 已经标出「必须重启」的子集，可作为切入点 |
-| T20 | `settings.json` 与 `.env` 并存，同一个键可能出现在两处 | 排查「为什么是这个值」时容易看错文件 | 优先级已在 §14.8 写明（网页 > 环境变量 > .env > 默认），且 `GET /admin/api/config` 的 `values` 直接给出生效值；长期看可以去掉 `.env` 这一层 |
+| ~~T20~~ | ~~`settings.json` 与 `.env` 并存，同一个键可能出现在两处~~ | **已缓解**：`src/env-migration.mjs` 提供迁移路径（启动 warn 列出可迁移项 → 设置页「从 .env 导入」→ 写进 `settings.json`，只增不改），`.env.example` 与 README 都改成「`.env` 可选、只做启动引导」。`.env` 这一层仍然保留（删掉会让老部署静默失效），但两者并存的状态现在**可见、可一键收敛** | 见 §13.1 |
 | ~~T21~~ | ~~CI 只做镜像构建，**不跑测试**（`docker.yml` 明确不跑）~~ | **已修复**：`docker.yml` 新增 `test` job（checkout → setup-node 22 → setup-go 1.23 → `npm ci` → `npm run pow:build` → `npm test`）。**必须编 `bin/ds-pow`**：`attachment-affinity` / `direct-failover` / `pow-cache` 用的是真求解器，缺了就红而不是 skip；Chromium 不用装，浏览器用例会自动 skip（本地已验证：无 Chromium 时 354 pass / 0 fail / 24 skipped） | 见 §14.2 |
 | T22 | `driver.test.mjs` 用 400ms / 2500ms 这类极短超时验超时逻辑 | 机器负载高时偶发 1 例失败，容易误判成回归 | 已写入 §14.3 的「重跑一次判定偶发」；彻底解法是把超时改成可注入的假时钟，但改动面较大 |
 
