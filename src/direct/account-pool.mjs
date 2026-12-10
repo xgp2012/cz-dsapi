@@ -56,6 +56,16 @@ export class AccountPool {
       lastError: null,
       /** 登录态失效：换 token / 重启进程之前这个号不会再被选中 */
       authFailed: false,
+      /**
+       * 最近一次失败的种类：'auth' | 'rate_limit' | 'error' | null。
+       *
+       * 用来在「所有号都在冷却」时给出正确的对外语义 ——
+       * 只看 authFailed 标志位是不够的：DeepSeek 的失效 token 返回的是
+       * HTTP 200 + `{"code":40003,"msg":"INVALID_TOKEN"}`，这种响应走普通
+       * markUnavailable，不会置 authFailed，于是「所有 token 都废了」
+       * 被误报成「所有账号都在限流冷却中」，客户端按 Retry-After 白等。
+       */
+      lastFailureKind: null,
       lastUsedAt: 0,
       requests: 0,
       /**
@@ -175,10 +185,22 @@ export class AccountPool {
     return this.accounts.length > 0 && this.accounts.every((a) => a.authFailed);
   }
 
+  /**
+   * 所有账号是不是都因为「登录态失效」在冷却（不只看 authFailed 标志位）。
+   *
+   * 用来区分「真限流」和「所有 token 都废了」：后者应当报登录态错误 + 提示重新 auth，
+   * 而不是 429 让客户端按 Retry-After 白等。
+   */
+  allAuthUnavailable() {
+    if (!this.accounts.length) return false;
+    return this.accounts.every((a) => a.authFailed || a.lastFailureKind === 'auth');
+  }
+
   markLimited(account, ms) {
     account.cooldownUntil = Math.max(account.cooldownUntil, Date.now() + ms);
     account.limitedCount += 1;
     account.lastError = '触发限流';
+    account.lastFailureKind = 'rate_limit';
     this.#recordRisk(account, RISK_LIMITED);
     const seconds = Math.round(ms / 100) / 10;
     this.log.warn(
@@ -192,10 +214,11 @@ export class AccountPool {
    * 账号级失败（登录态失效 / 上游报错）导致的停用。
    * 冷却期内这个号不会被选中，避免每次请求先撞一次坏号、要靠客户端重发才能换号。
    */
-  markUnavailable(account, ms, reason, { authFailed = false } = {}) {
+  markUnavailable(account, ms, reason, { authFailed = false, kind = 'error' } = {}) {
     account.cooldownUntil = Math.max(account.cooldownUntil, Date.now() + ms);
     account.errorCount += 1;
     account.lastError = reason;
+    account.lastFailureKind = authFailed ? 'auth' : kind;
     if (authFailed) account.authFailed = true;
     this.#recordRisk(account, authFailed ? RISK_AUTH_FAILED : RISK_ERROR);
     const seconds = Math.round(ms / 100) / 10;
@@ -210,6 +233,7 @@ export class AccountPool {
     account.cooldownUntil = 0;
     account.authFailed = false;
     account.lastError = null;
+    account.lastFailureKind = null;
     // 注意：**不清空 riskEvents**。一次成功不能证明历史风险不存在，
     // 真正的恢复是让事件随时间自然衰减（见 riskScore 的半衰期）。
   }

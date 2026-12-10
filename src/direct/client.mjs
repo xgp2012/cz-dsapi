@@ -41,6 +41,34 @@ const POW_POOL_SIZE = 2;
 export const AUTH_INVALID_COOLDOWN_MS = 24 * 60 * 60_000;
 
 /**
+ * DeepSeek 的登录态失效不走 HTTP 401，而是 HTTP 200 + 业务错误：
+ *
+ *   {"code":40003,"msg":"INVALID_TOKEN","data":null}
+ *
+ * 只按 res.status 判定的话，这类响应会落进通用的 UpstreamError，
+ * 对外表现为两种错误语义：
+ *   1) 多 token 全失效 → 误报 429「所有账号都在限流冷却中」，客户端按 Retry-After 白等；
+ *   2) 单 token 失效 → 完全不标记，每次请求都真打一次上游（白付 session + PoW）。
+ *
+ * 这里只认 **msg 精确等于这几个值**（不做宽松正则）：
+ * 「Authorization Failed (invalid token)」这类文案分不清是真失效还是风控临时拦截，
+ * 用它触发 24h 停用会把好号误锁一天（authFailed 一旦置位就不会自愈，必须换 token 才恢复）。
+ */
+const AUTH_INVALID_MESSAGES = new Set([
+  'INVALID_TOKEN',
+  'TOKEN_EXPIRED',
+  'TOKEN_INVALID',
+  'USER_NOT_FOUND',
+  'NOT_LOGGED_IN',
+]);
+
+/** 上游 msg 是否是明确的「登录态失效」 */
+export function isAuthInvalidMessage(message) {
+  if (!message) return false;
+  return AUTH_INVALID_MESSAGES.has(String(message).trim().toUpperCase());
+}
+
+/**
  * 判断错误是否属于「这个账号此刻不能用」，可以在同一个请求里换号重试。
  *
  * 客户端断开（499）、超时、参数类错误都跟账号无关，直接抛给调用方；
@@ -109,6 +137,15 @@ export class DirectEngine {
     else delete powEnv.POW_WORKERS;
     this.pow = new PowSolver({ bin: config.direct.powBin, logger, env: powEnv });
     this.fileCache = new Map();
+    /**
+     * 上传得到的 file id → 上传它的账号 index。
+     *
+     * DeepSeek 的附件/图片是**账号私有**的：用 A 账号上传、再用 B 账号发请求，
+     * ref_file_ids 会被静默忽略 —— 模型只看到「已作为附件上传」的说明却读不到内容，
+     * 表现为莫名其妙地回一句「我遇到了问题」或者干脆不干活。
+     * 所以发请求时要按 file id 把账号钉回上传方。
+     */
+    this.fileOwners = new Map();
     this.inflight = 0;
     this.closed = false;
     this.coldStarted = false;
@@ -243,6 +280,17 @@ export class DirectEngine {
     }
     await this.ensureStarted();
 
+    // 附件是账号私有的：只要有 ref_file_ids，就锁定上传它们的那个账号
+    const fileOwnerIndex = (() => {
+      if (!refFileIds?.length) return null;
+      const owners = refFileIds
+        .map((fileId) => this.fileOwners.get(fileId))
+        .filter((index) => index !== undefined);
+      if (!owners.length) return null;
+      // 混了多个账号的文件就没法钉死，交给轮询
+      return owners.every((index) => index === owners[0]) ? owners[0] : null;
+    })();
+
     this.inflight += 1;
     const startedAt = Date.now();
     const { accountCooldownMs, rateLimitBackoffMs, maxCooldownWaitMs } = this.config.runtime;
@@ -253,12 +301,19 @@ export class DirectEngine {
         if (signal?.aborted) throw new UpstreamError('客户端已断开', { status: 499, code: 'client_closed' });
 
         const now = Date.now();
-        const account = this.pool.pick(now);
+        // 带 ref_file_ids 时必须回到上传它们的那个账号：附件是账号私有的，
+        // 换号会让附件静默丢失（模型读不到内容，只看到"已上传"的说明）。
+        // 但那个号正在冷却时不要强行钉住 —— 宁可回退到轮询，也不要干等一个坏号。
+        const pinned =
+          fileOwnerIndex !== null && fileOwnerIndex !== undefined
+            ? this.pool.accounts[fileOwnerIndex] ?? null
+            : null;
+        const account = pinned && pinned.cooldownUntil <= now ? pinned : this.pool.pick(now);
         if (!account) {
           const wait = this.pool.nextAvailableAt() - now;
           if (wait > maxCooldownWaitMs) {
             // 所有号都是登录态失效停用的：报登录态错误，别让调用方误以为是限流
-            if (this.pool.allAuthFailed()) throw new AuthExpiredError();
+            if (this.pool.allAuthUnavailable()) throw new AuthExpiredError();
             throw new RateLimitError(
               `所有账号都在限流冷却中，约 ${Math.ceil(wait / 1000)}s 后恢复（可往号池加 token）`,
               { retryAfterMs: wait },
@@ -293,12 +348,18 @@ export class DirectEngine {
           } else if (err instanceof AuthExpiredError) {
             retryAfterMs = AUTH_INVALID_COOLDOWN_MS;
             this.pool.markUnavailable(account, retryAfterMs, '登录态失效', { authFailed: true });
-          } else if (this.pool.size > 1) {
-            // 上游报错/人机验证：有别的号就轮换，没有别的号就别把自己锁死
-            retryAfterMs = Math.max(1000, accountCooldownMs);
-            this.pool.markUnavailable(account, retryAfterMs, err.message || '账号不可用');
           } else {
-            throw err;
+            // 上游报错 / 人机验证 / 登录态问题：先标记这个号，免得下次请求又从它开始重撞一遍。
+            //
+            // 以前这里分叉：pool.size > 1 才标记，单 token 直接 throw 什么都不记 ——
+            // 实测单 token 时 cooldownMs=0、errorCount=0、lastError=null、连一条 WARN 都没有，
+            // 每次请求都真打一次上游，白付一次 session + PoW，而 /healthz 上什么都看不出来。
+            //
+            // 标记但不「锁死」：用一个很短的冷却（最多 1s），唯一的号不会被困住，
+            // 又能把 lastError / errorCount / lastFailureKind 留下来给日志和 /healthz 看。
+            retryAfterMs = Math.min(1000, Math.max(0, accountCooldownMs));
+            this.pool.markUnavailable(account, retryAfterMs, err.message || '账号不可用');
+            if (this.pool.size === 1) throw err;
           }
 
           if (partialOutput) throw err;
@@ -319,7 +380,7 @@ export class DirectEngine {
             continue;
           }
           if (this.pool.size > 1) {
-            if (this.pool.allAuthFailed()) throw new AuthExpiredError();
+            if (this.pool.allAuthUnavailable()) throw new AuthExpiredError();
             if (err instanceof RateLimitError) {
               throw new RateLimitError('号池里的账号都被限流了，稍后重试或再加 token', {
                 retryAfterMs: Math.max(1000, wait),
@@ -428,7 +489,11 @@ export class DirectEngine {
             this.log.debug(`账号 #${account.index + 1} PoW 被拒（${message}），重新获取后重试一次`);
             continue;
           }
-          if (res.status === 401 || res.status === 403) throw new AuthExpiredError();
+          // 登录态失效既可能是 HTTP 401/403，也可能是 HTTP 200 + code 40003
+          // + msg INVALID_TOKEN（DeepSeek 的实际行为），两种都要认出来。
+          if (res.status === 401 || res.status === 403 || isAuthInvalidMessage(message)) {
+            throw new AuthExpiredError();
+          }
           if (res.status === 429 || /频繁|rate/i.test(message)) throw new RateLimitError(message);
 
           // 网页接口返回错误：重试最多 3 次再抛错。
@@ -568,7 +633,6 @@ export class DirectEngine {
   async uploadImages(images = [], { signal } = {}) {
     if (!images.length) return [];
     await this.ensureStarted();
-    const account = this.#uploadAccount();
 
     const ids = [];
     for (const image of images) {
@@ -581,6 +645,8 @@ export class DirectEngine {
           code: 'image_too_large',
         });
       }
+      // 每张图按自己的内容 hash 选号：同一张图永远落在同一个账号，缓存才命中
+      const account = this.#uploadAccount(this.#contentHash(buffer));
       ids.push(
         await this.#uploadFile(
           account,
@@ -603,7 +669,6 @@ export class DirectEngine {
   async uploadAttachments(files = [], { signal } = {}) {
     if (!files.length) return [];
     await this.ensureStarted();
-    const account = this.#uploadAccount();
 
     const ids = [];
     for (const file of files) {
@@ -616,6 +681,8 @@ export class DirectEngine {
           code: 'attachment_too_large',
         });
       }
+      // 同图片：按内容 hash 选号，保证同一份内容永远落在同一个账号
+      const account = this.#uploadAccount(this.#contentHash(buffer));
       ids.push(
         await this.#uploadFile(
           account,
@@ -636,26 +703,60 @@ export class DirectEngine {
    *
    * 注意：这里**不占用** inflight 名额 —— 上传是一次短请求，用 pick() 拿号却不
    * release 会让该账号的 inflight 只增不减，配了 MAX_INFLIGHT_PER_ACCOUNT 时
-   * 几个文件传完就把账号永久锁死。所以直接轮询可用账号，不动 inflight/requests 计数。
+   * 几个文件传完就把账号永久锁死。所以只在可用账号里挑，不动 inflight/requests 计数。
+   *
+   * 传 `hash` 时按内容稳定选号（而不是每次轮询）：
+   *  - 同一份内容永远落在同一个账号上，`文件 → 账号` 的归属稳定，缓存才能真正命中；
+   *  - 轮询会让同一内容每次换号上传，既浪费请求，缓存也永远 miss，
+   *    而且每次都要多一条 `file id → 账号` 的归属记录。
    */
-  #uploadAccount() {
+  #uploadAccount(hash) {
     const now = Date.now();
-    for (let i = 0; i < this.pool.accounts.length; i += 1) {
-      const account = this.pool.accounts[i];
-      if (account.cooldownUntil <= now && !account.authFailed) return account;
+    const usable = (account) => account.cooldownUntil <= now && !account.authFailed;
+
+    if (this.pool.size === 1) {
+      if (!this.pool.accounts.length) throw new AuthExpiredError();
+      return this.pool.accounts[0];
     }
+
+    // 已经缓存过这份内容：必须回到那个账号，否则 file id 在别的账号下不通
+    if (hash) {
+      for (const [key, entry] of this.fileCache) {
+        if (entry.expiresAt > now && key.endsWith(`:${hash}`)) {
+          const index = Number.parseInt(key.slice(0, key.indexOf(':')), 10);
+          const owner = this.pool.accounts[index];
+          if (owner && usable(owner)) return owner;
+        }
+      }
+      // 按 hash 稳定映射到一个账号；优先在可用的里挑
+      const list = this.pool.accounts.filter(usable);
+      const pool = list.length ? list : this.pool.accounts;
+      let sum = 0;
+      for (let i = 0; i < hash.length; i += 1) sum = (sum * 31 + hash.charCodeAt(i)) % 1000003;
+      return pool[sum % pool.length];
+    }
+
+    const first = this.pool.accounts.find(usable);
+    if (first) return first;
     if (!this.pool.accounts.length) throw new AuthExpiredError();
     return this.pool.accounts[0];
   }
 
+  /** 内容 hash（和 #uploadFile 里的缓存 key 用同一套算法） */
+  #contentHash(buffer) {
+    return crypto.createHash('sha256').update(buffer).digest('hex');
+  }
+
   async #uploadFile(account, file, signal) {
     const { buffer, mime, name } = file;
-    const hash = crypto.createHash('sha256').update(buffer).digest('hex');
-    const cached = this.fileCache.get(hash);
+    const hash = this.#contentHash(buffer);
+    // 同一个文件在不同账号下是两个互不相通的 file id，缓存必须按账号隔离
+    const cacheKey = `${account.index}:${hash}`;
+    const cached = this.fileCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) return cached.id;
     // 原来只在命中时检查过期：长期运行的进程里过期条目永远不删，
     // Map 会随上传次数无限增长。这里在写入前顺手清掉过期项并设上限。
-    if (cached) this.fileCache.delete(hash);
+    if (cached) this.fileCache.delete(cacheKey);
     if (this.fileCache.size >= 512) {
       const now = Date.now();
       for (const [key, entry] of this.fileCache) {
@@ -686,15 +787,20 @@ export class DirectEngine {
     const body = await readJsonSafely(res);
     const id = body?.data?.biz_data?.id;
     if (!id) {
-      if (res.status === 401 || res.status === 403) throw new AuthExpiredError();
       const message = body?.msg || body?.data?.biz_msg || `HTTP ${res.status}`;
+      // 同 chat 路径：登录态失效也可能是 HTTP 200 + INVALID_TOKEN
+      if (res.status === 401 || res.status === 403 || isAuthInvalidMessage(message)) {
+        throw new AuthExpiredError();
+      }
       if (res.status === 429 || /频繁/.test(message)) throw new RateLimitError(message);
       this.log.warn('上传附件失败', { name, message, status: res.status });
       throw new UpstreamError(`上传附件失败：${message}`, { code: 'attachment_upload_failed' });
     }
 
-    this.fileCache.set(hash, { id, expiresAt: Date.now() + FILE_CACHE_TTL_MS });
-    this.log.debug('附件已上传', { name, bytes: buffer.length });
+    this.fileCache.set(cacheKey, { id, expiresAt: Date.now() + FILE_CACHE_TTL_MS });
+    // 记下归属：发请求时要按 file id 把账号钉回上传方
+    this.fileOwners.set(id, account.index);
+    this.log.debug('附件已上传', { name, bytes: buffer.length, account: account.index + 1 });
     return id;
   }
 
@@ -758,8 +864,11 @@ export class DirectEngine {
     const body = await readJsonSafely(res);
     const session = body?.data?.biz_data?.chat_session;
     if (!session?.id) {
-      if (res.status === 401 || res.status === 403) throw new AuthExpiredError();
       const message = body?.msg || body?.data?.biz_msg || `HTTP ${res.status}`;
+      // 同 chat 路径：登录态失效也可能是 HTTP 200 + INVALID_TOKEN
+      if (res.status === 401 || res.status === 403 || isAuthInvalidMessage(message)) {
+        throw new AuthExpiredError();
+      }
       if (res.status === 429 || /频繁/.test(message)) throw new RateLimitError(message);
       throw new UpstreamError(`创建会话失败：${message}`, { code: 'session_failed' });
     }
@@ -776,11 +885,14 @@ export class DirectEngine {
     const body = await readJsonSafely(res);
     const challenge = body?.data?.biz_data?.challenge;
     if (!challenge) {
-      if (res.status === 401 || res.status === 403) throw new AuthExpiredError();
-      throw new UpstreamError(
-        `获取 PoW 挑战失败：${body?.msg || body?.data?.biz_msg || `HTTP ${res.status}`}`,
-        { code: 'pow_challenge_failed' },
-      );
+      const message = body?.msg || body?.data?.biz_msg || `HTTP ${res.status}`;
+      // 同 chat 路径：登录态失效也可能是 HTTP 200 + INVALID_TOKEN
+      if (res.status === 401 || res.status === 403 || isAuthInvalidMessage(message)) {
+        throw new AuthExpiredError();
+      }
+      throw new UpstreamError(`获取 PoW 挑战失败：${message}`, {
+        code: 'pow_challenge_failed',
+      });
     }
     return challenge;
   }
