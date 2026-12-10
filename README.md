@@ -412,20 +412,47 @@ npm run auth -- --list      # 查看号池（token 打码）
 | `DEEPSEEK_PROXY` | 所有号共用 | 单个代理，只适合单账号；多号共用同一出口等于没做隔离 |
 | 都不配 | – | 直连 |
 
+支持 6 种写法（默认端口：http 代理 `8080`、https 代理 `443`、SOCKS `1080`）：
+
+| 写法 | 说明 |
+|---|---|
+| `http://host:port` · `https://host:port` | CONNECT 代理；`https` 表示到代理这一段也走 TLS |
+| `socks5://user:pass@host:port` · `socks5h://…` | SOCKS5；`socks5h` 把域名交给代理解析，避免本机 DNS 泄露 |
+| `socks4://user@host:port` · `socks4a://…` | SOCKS4 / SOCKS4a；`socks4` 只支持 IPv4 目标 |
+| `host:port` | 省略协议按 http 处理 |
+
+> 地址可以带 `user:pass@`，凭据在日志和页面上都会打码（`socks5://***@host:port`）。
+> 控制台「账号」页回显的是**打码后**的地址：带 `***` 的行表示保持原值不变，清空该行才是取消代理。
+> 协议细节见 [docs/DEVELOPMENT.md §6.7](docs/DEVELOPMENT.md)。
+
 ```bash
-DEEPSEEK_PROXIES='http://u:p@10.0.0.1:8080,http://10.0.0.2:8080'
+DEEPSEEK_PROXIES='socks5://u:p@10.0.0.1:1080,http://10.0.0.2:8080'
 ```
 
 三者都在启动时读取，**改完要重启**（`DEEPSEEK_PROXY` 的改动同理）。
-
-> 只支持 http / https 代理（HTTPS 目标走 `CONNECT` 隧道），**不支持 SOCKS**；地址可以带
-> `user:pass@`，凭据在日志和页面上都会打码。
-> 控制台「账号」页回显的是**打码后**的地址：带 `***` 的行表示保持原值不变，清空该行才是取消代理。
 
 - 同一账号的四个上游请求（建会话 / 取 PoW / 补全 / 上传附件）走**同一个出口**
   —— 上传一个 IP、对话另一个 IP 本身就是特征；
 - 代理不可用 → 这个号的请求失败 → 账号进冷却 → **同一次请求里自动换下一个号重试**
   （和其它账号级失败一样），不会把整轮请求打死。
+
+#### 代理池（可选）
+
+号一多，手工配出口就成了负担。池子定期拉一批代理、探活，然后补到空位上：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `DEEPSEEK_PROXY_POOL_SOURCES` | 空 | 逗号分隔的 URL 或本地文件路径（文件里每行一个代理）；留空 = 不用池子 |
+| `PROXY_POOL_REFRESH_MS` | `900000` | 刷新间隔（下限 `60000`） |
+| `PROXY_POOL_MAX` | `50` | 每次最多取多少候选 |
+| `PROXY_POOL_PROBE_CONCURRENCY` | `6` | 探活并发 |
+
+这四项也能在控制台「设置」页改。
+
+- 只补空缺：上面手工配的出口**永远优先**，池子不覆盖；
+- 分配稳定：池子不变时同一个号始终拿到同一个出口（出口 IP 频繁变化本身就是风控特征），只有该出口冷却时才顺延；
+- 探活只做「连上 + TLS 握手」，不发请求、不消耗账号额度；来源挂掉不影响服务，池子空了账号回落直连；
+- **不内置公共免费代理列表**：存活率低、出口 IP 早被打烂，「一堆代理 IP 轮流访问同一个账号」比固定家宽 IP 更像机器人 —— 来源得自己给（自建 / 付费代理商 API / 内网清单）。
 
 ## prompt 拼接顺序
 
@@ -599,7 +626,7 @@ DEEPSEEK_PROXIES='http://u:p@10.0.0.1:8080,http://10.0.0.2:8080'
 | `POST /admin/api/accounts` | 保存 token（`{tokens, mode: append\|replace}`） |
 | `POST /admin/api/accounts/verify` | 逐条校验登录态（会真的发一条最短消息） |
 | `POST /admin/api/accounts/remove` | 删除已保存 token（`{index}`，1 起） |
-| `GET /admin/api/config` · `PUT /admin/api/config` | 读 / 写 `data/settings.json`（52 项，重启后生效） |
+| `GET /admin/api/config` · `PUT /admin/api/config` | 读 / 写 `data/settings.json`（56 项，重启后生效） |
 | `GET /admin/api/logs?lines=300` | 读 `data/server.log` 尾部 |
 | `POST /admin/api/restart` | 重启服务（源码 / 打包 / 容器三种形态各有对应路径） |
 
@@ -648,7 +675,7 @@ DEEPSEEK_PROXIES='http://u:p@10.0.0.1:8080,http://10.0.0.2:8080'
 | `ACCOUNT_PROBE_INTERVAL_MS` | `600000` | 后台探活间隔：复检一个停用/冷却中的账号，通过就自动恢复；`0` 关闭（最小 60000） |
 | `IDLE_SHUTDOWN_MS` | `900000` | 浏览器引擎空闲回收 |
 
-上面这些（以及引擎、并发、超时、浏览器参数等共 **52 项**）大多可以在网页控制台的「设置」页直接改，
+上面这些（以及引擎、并发、超时、浏览器参数等共 **56 项**）大多可以在网页控制台的「设置」页直接改，
 保存在数据目录的 `settings.json`，重启后生效，不需要编辑器也不需要终端。
 
 **配置的唯一权威就是控制台「设置」页**，`.env` 已经是可选的历史入口：

@@ -168,7 +168,8 @@ src/anthropic/sse.mjs       Anthropic SSE writer（event: + data:）
 
 ```
 src/direct/client.mjs       DirectEngine：会话/PoW/补全/上传/换号重试
-src/direct/proxy.mjs        每号独立出口：代理解析 / 打码 / CONNECT 隧道 / fetch 适配（见 §6.7）
+src/direct/proxy.mjs        每号独立出口：代理协议解析 / 打码 / CONNECT+SOCKS 隧道 / 探活 / fetch 适配（见 §6.7）
+src/direct/proxy-pool.mjs   代理池：拉列表 / 探活 / 稳定分配（见 §6.7）
 src/direct/account-pool.mjs AccountPool：轮询、冷却、每号设备 ID/PoW/会话池
 src/direct/pow.mjs          PowSolver：ds-pow 子进程封装（15s 超时）
 src/direct/stream.mjs       patch 协议解析 + 增量追踪器 + SSE 切帧
@@ -814,14 +815,37 @@ unknown → TimeoutError / 上游 5xx / ECONNREFUSED / 其它
 发消息」是最好串的关联。给每个号配独立出口是唯一能真正解耦多号的措施（§16.11 里原本列在
 "没做、也不建议做"的那一项，现在做了）。
 
+#### 支持的代理协议
+
+| 写法 | 说明 |
+|---|---|
+| `http://host:port` | HTTP CONNECT 代理 |
+| `https://host:port` | 到代理这一段也走 TLS 的 CONNECT 代理 |
+| `socks5://user:pass@host:port` | SOCKS5，**本地**解析目标域名 |
+| `socks5h://user:pass@host:port` | SOCKS5，域名交给**代理**解析（避免本机 DNS 泄露） |
+| `socks4://user@host:port` | SOCKS4（只支持 IPv4 目标，本地解析） |
+| `socks4a://user@host:port` | SOCKS4a（域名交给代理解析） |
+| `host:port` | 省略协议按 http 处理（运维常见写法） |
+
+默认端口：http 代理 `8080`、https 代理 `443`、SOCKS `1080`。
+
+六种协议全部收敛到 **`openPipe()`**：拿到一条连到目标 `host:port` 的裸 socket，
+再由 `https.Agent#createConnection` 在它上面做 TLS。所以上层（补全流、附件上传、SSE）
+完全不感知协议差异，**新增一种协议只需要写一个握手**，不碰请求编排。
+
+凭据一律打码（`socks5://***@host:port`），日志和页面上都不会出现密码。
+
 #### 为什么不用 `undici.ProxyAgent`
 
-本项目刻意只有一个运行时依赖（playwright）。`proxy.mjs` 只做一件事：**HTTPS over HTTP(S)
-CONNECT 隧道**，用 `https.Agent#createConnection` 把隧道塞进标准请求流程：
+本项目刻意只有一个运行时依赖（playwright），而 undici 的 `ProxyAgent` 只认 HTTP CONNECT，
+SOCKS 更是不支持。所以 `proxy.mjs` 自己握手 —— **零依赖**，没有引入 undici / socks-proxy-agent ——
+再用 `https.Agent#createConnection` 把裸 socket 塞进标准请求流程：
 
 ```
-parseProxy()       → { protocol, host, port, auth(Basic), label }
-TunnelAgent        → net/tls 连代理 → CONNECT host:port → 在隧道上再 TLS → 交给 http 栈
+parseProxy()       → { protocol, kind, host, port, auth / username+password, remoteDns, label }
+openPipe()         → 连代理（https 代理先做一层 TLS）→ 按 kind 握手
+                     （CONNECT / SOCKS4 / SOCKS4a / SOCKS5 / SOCKS5h）→ 裸 socket
+TunnelAgent        → 在裸 socket 上做 TLS（servername = 目标主机名）→ 交给 http 栈
 proxyFetch()       → 返回与 fetch 对齐的最小对象：ok / status / headers.get() / body(async iterable) / text()
 serializeBody()    → FormData → multipart（附件上传依赖这条；http.request 不会替我们做）
 ```
@@ -878,14 +902,17 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 
 #### 边界与已知缺口
 
-- **只支持 http / https 代理**（CONNECT 隧道）。SOCKS5 需要另一套握手，`parseProxy` 直接报错，
-  不假装支持。
+- **单跳代理**：不做代理链、不做 PAC、不做 TLS 中间人。六种写法之外的（`socks://`、
+  `socks5+http://` 之类）`parseProxy` 直接报错，不假装支持。
 - **TLS 校验保持默认**（`servername` = 目标主机名）。没有提供关闭校验的开关 ——
   代理只应该转发流量，不该成为中间人的理由。
-- **已知未覆盖**：CONNECT 之后的 TLS 腿没有自动化测试（本地没有 localhost 的可信证书，
-  硬测只能关掉校验，那会顺手把生产代码的校验也测没）。`test/proxy.test.mjs` 覆盖的是
-  握手、认证头、错误映射、multipart 序列化、流式读取、绝对 URI 语义。
-  上真代理前建议手工冒烟一次（`DEEPSEEK_PROXY=... npm start` + 一次对话）。
+- **已知未覆盖**：CONNECT / SOCKS 握手之后的 **TLS 腿没有自动化测试**（本地没有 localhost
+  的可信证书，硬测只能关掉证书校验，那会顺手把生产代码的校验也测没）。
+  `test/proxy.test.mjs` + `test/proxy-protocols.test.mjs` 覆盖的是握手字节（SOCKS5 地址类型 /
+  RFC 1929 用户名密码子协商 / SOCKS4a 的 userid + 域名）、认证头、错误映射、multipart
+  序列化、流式读取、绝对 URI 语义；`test/proxy-pool.test.mjs` 覆盖列表解析、探活排序、
+  稳定分配、冷却顺延、打码。
+  **上真代理前建议手工冒烟一次**（`DEEPSEEK_PROXY=... npm start` + 一次对话）。
 - **踩过的坑（测试抓到的）**：`new URL('https://host/x').port` 是**空串**（443 是默认端口），
   直接拼会得到 `CONNECT host: HTTP/1.1` 这种畸形请求 —— 代理直接断连，
   而错误只说"代理不可用"。`TunnelAgent` 里显式归一化成 `{host, port}`。
@@ -901,6 +928,60 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 | 日志 `账号 #N 的代理配置无效，按直连处理：…` | 代理写错时**不阻断启动**，只降级 + warn |
 
 > 打码规则见 `maskProxy()`：协议 + `***@` + 主机 + 端口，**用户名和密码都不出现**。
+
+#### 代理池（`src/direct/proxy-pool.mjs`）
+
+手工给每个号配出口，号一多就是运维负担；代理死了还得人工换。池子只做三段：
+**定期拉列表 → 探活 → 稳定分配**。接线在 `client.mjs`：`config.direct.proxyPool.sources`
+非空才建池，`start()` 立刻刷一次、之后按间隔刷，`onRefresh` 触发 `#applyPoolProxies()`。
+
+配置项（**都能在控制台「设置」页改**，也可用环境变量）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `DEEPSEEK_PROXY_POOL_SOURCES` | 空 | 逗号分隔的 URL 或本地文件路径，文件里每行一个代理；**留空 = 不用池子** |
+| `PROXY_POOL_REFRESH_MS` | `900000` | 刷新间隔（下限 `60000`） |
+| `PROXY_POOL_MAX` | `50` | 每次最多取多少候选 |
+| `PROXY_POOL_PROBE_CONCURRENCY` | `6` | 探活并发 |
+
+| 段 | 做什么 | 失败怎么办 |
+|---|---|---|
+| 拉取 | 逐个来源 `fetch`（15s 超时）或读文件 → `parseProxyList` 解析 / 去重 / 限量（注释行、CSV、裸 `host:port` 都能吃） | 单个来源挂了只记 warn，其它来源照用 |
+| 探活 | 按并发跑 `probeProxy()`：`openPipe()` + TLS 握手 → 按耗时升序 | 探不通的不进池子 |
+| 分配 | `assign(index)` 分给「没有手工配代理」的号 | 池子为空 → 账号回落直连 |
+
+**探活只做「连上 + TLS 握手」，不发 HTTP 请求**：探活跑在后台定时任务里，拿上游接口探活
+等于自己制造消息流量、白烧额度（和 §6.6 的账号探活同一个理由）。能连上并完成握手，
+已经足够判断「这个代理能到达目标」。
+
+**分配是稳定的**：`assign()` 取 `healthy[index % healthy.length]` —— 池子不变时同一个号
+**永远**拿到同一个出口。出口 IP 频繁变化本身就是风控特征（和 §16.11 的「设备画像长期自洽」
+同一个理由）。只有该出口在冷却时才顺延到下一个。
+
+**优先级**：控制台「账号」页 / `DEEPSEEK_PROXIES` 手工配的出口**永远优先**，池子只补空缺
+（`#applyPoolProxies()` 跳过 `account.explicitProxy`），不覆盖运维显式指定的东西。
+
+**失败语义**：池子分的出口失败 → `markFailed()` 冷却 5 分钟 → 同一次请求里换下一个号
+（走 §6.2 的账号级失败路径，不为代理单独写重试）。探活失败 / 来源全挂不影响服务。
+
+**刻意不内置公共免费代理列表**：
+
+| 理由 | 说明 |
+|---|---|
+| 存活率极低 | 大量条目连不上，或者连上就断 |
+| 出口 IP 早已被打烂 | 风控看到的是「一堆代理 IP 轮流访问同一个账号」，比固定家宽 IP 更像机器人 —— 与防封目标相反 |
+| 稳定性差 | 会让「同一账号的四个请求走同一出口」这条不变量（I12）频繁失效 |
+
+所以 `sources` 必须由部署者给：自建代理、付费代理商 API、内网清单都行。
+
+池子自己的观测点：
+
+| 位置 | 能看到什么 |
+|---|---|
+| `ProxyPool.status()` | `enabled` / `sources` / `candidates` / `healthy` / `cooling` / `lastRefreshAt` / `lastError` / 前 20 个打码出口 |
+| 日志 `代理池刷新完成：候选 N 个，可用 M 个（Xms）` | 每轮刷新结果 |
+| 日志 `代理池里没有可用代理，账号会回落到直连…` | warn：池子空了，等于所有号共用本机出口 |
+| 日志 `代理池已分配给 N 个账号（其余沿用直连或手工配置）` | 分配结果 |
 
 ---
 
@@ -1395,7 +1476,7 @@ ApiError(status, message, {type, code, param})
 | POST | `/admin/api/accounts/verify` | 逐条校验**刚粘贴的 token**（**会真的发一条最短消息**）；同一时间只允许一批 |
 | POST | `/admin/api/accounts/probe` | 立即复检**运行中的号池**（不消耗消息额度，见 §6.6）；`probeRunning` 串行；返回 `{ok, probed, ms, results}` |
 | POST | `/admin/api/accounts/remove` | `{index}`（1 起）；不允许删到空 |
-| GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 52 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`/`dotenv`（见 §13.1、§14.8） |
+| GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 56 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`/`dotenv`（见 §13.1、§14.8） |
 | POST | `/admin/api/config/import-env` | 把 `.env` 里「网页也能改」的项搬进 `settings.json`（只增不改，见 §13.1） |
 | GET | `/admin/api/logs?lines=` | 读 `data/server.log` 尾部（最多 512KB，clamp 50–5000） |
 | POST | `/admin/api/restart` | 分两种形态：源码 → `spawn(node, server-ctl restart)`；打包 exe → 自行重启（见下） |
@@ -1571,6 +1652,7 @@ ApiError(status, message, {type, code, param})
 | 引擎 | `ENGINE`(direct) `POW_BIN`(bin/ds-pow) `DEEPSEEK_BASE_URL` |
 | 账号 | `DEEPSEEK_USER_TOKEN(S)` / `data/auth.json` |
 | 出口 | `DEEPSEEK_PROXIES`（与 token 同序）/ `DEEPSEEK_PROXY`（单代理共用）；控制台「账号」页写的 `data/auth.json#proxies` 优先级更高（见 §6.7） |
+| 代理池 | `DEEPSEEK_PROXY_POOL_SOURCES`（空 = 不用池子）`PROXY_POOL_REFRESH_MS`(15min；下限 60s) `PROXY_POOL_MAX`(50) `PROXY_POOL_PROBE_CONCURRENCY`(6) |
 | 行为 | `DEEPSEEK_THINKING`(always) `DEEPSEEK_SEARCH`(false) `DEEPSEEK_MANAGE_TOGGLES`(true) `DEFAULT_MODEL` |
 | 伪装 | `DEEPSEEK_DEVICE_PROFILE`(chrome-win) `DEEPSEEK_COLD_START`(true) `DEEPSEEK_HUMAN_TIMING`(true) |
 | 服务 | `HOST`(127.0.0.1) `PORT`(8787) `API_KEY` `CORS_ORIGIN`(*) `LOG_LEVEL`(info) |
@@ -2013,7 +2095,7 @@ runtime  node:22-bookworm-slim   apt 运行时库 + 生产依赖 + chromium-head
 
 > 配置目录不可写时仍用 **409** 而不是 500：这是环境限制，不是服务端故障。
 
-配置页现在覆盖 **52 项**，分 8 组渲染（基础 / 运行与并发 / 长上下文 / 号池与限流 /
+配置页现在覆盖 **56 项**，分 8 组渲染（基础 / 运行与并发 / 长上下文 / 号池与限流 /
 服务与鉴权 / 直连特征 / 浏览器引擎 / 其它）。刻意**不放进网页**的只有三类：
 
 | 排除项 | 原因 |
@@ -2492,7 +2574,7 @@ RISK_LIMITED = 15  RISK_ERROR = 5  RISK_AUTH_FAILED = 100   上限 100
 | 方案 | 为什么没做 |
 |---|---|
 | 每号 60s 消息配额（主动拦截） | 单号场景下第 4 条会被本地挡住等数十秒，**直接违反「不牺牲体验」**。风险分散改由评分排序实现 |
-| 每号独立出口 IP | 唯一能真正解耦多号的措施 | **已实现**：`src/direct/proxy.mjs`（CONNECT 隧道）+ `AccountPool.proxy` + `client.mjs#request` 统一收口；控制台「账号」页可编辑，见 §6.7 |
+| 每号独立出口 IP | 唯一能真正解耦多号的措施 —— **已实现**：`src/direct/proxy.mjs`（http / https / socks4 / socks4a / socks5 / socks5h 六种写法收敛到 `openPipe()`）+ `src/direct/proxy-pool.mjs`（代理池自动补空缺）+ `AccountPool.proxy` + `client.mjs#request` 统一收口；控制台「账号」页可编辑，见 §6.7 |
 | 对数正态拉长冷路径尾（p99 到 1.5s+） | 统计上更像人，但均值会涨 100–300ms，属于牺牲体验 |
 
 ### 16.12 改控制台前端
