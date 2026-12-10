@@ -87,7 +87,15 @@ test('超限：客户端 system 过大时移进附件，协议提示词和最新
   assert.match(text, /SYSSTART/);
 });
 
-test('超限：工具声明过大时也能移进附件', () => {
+/*
+ * 工具声明**永远不挪进附件**。
+ *
+ * 旧行为是把放不下的工具声明挪进附件（这个用例以前就是这么断言的）。
+ * 但那会让模型在正文里看不到 `## Tool_functions:`，只能凭猜拼参数 ——
+ * 实测表现为缺必填字段 / 把工具声明当参数，折腾几轮后干脆只回一句正文停摆。
+ * 现在改为：放不下就明确报错，让调用方去压缩工具声明。
+ */
+test('超限：工具声明过大时**不**移进附件，而是明确报错', () => {
   const bigSchema = {
     type: 'function',
     function: {
@@ -102,14 +110,61 @@ test('超限：工具声明过大时也能移进附件', () => {
   });
 
   assertBudgetIsWorkable();
+  assert.throws(
+    () => planOverflow(prompt, { maxChars: TIGHT_BUDGET }),
+    (err) => {
+      assert.equal(err.status, 413);
+      // 报错必须给出可执行的下一步，否则用户只知道"太长了"却不知道怎么办
+      assert.match(err.message, /工具声明/);
+      assert.match(err.message, /不会被挪进附件/);
+      return true;
+    },
+  );
+});
+
+test('超限：放得下的工具声明必须留在正文里（不能既不在正文也不在附件）', () => {
+  // 这是历史 bug 的形状：budgetNow() 把 headBlocks 当"留在正文"扣了预算，
+  // 但组装 inline 时只拼了 header + 协议提示词，没被挪走的 head 块直接蒸发。
+  //
+  // 注意：对话必须真的超过 TIGHT_BUDGET，否则 planOverflow 会原样返回，
+  // 用例就变成"什么都没测"却照样绿（这个坑实际踩过一次）。
+  const toolSchema = {
+    type: 'function',
+    function: {
+      name: 'exec_shell',
+      description: 'TOOLMARK-' + 'e'.repeat(500) + '-TOOLMARK',
+      parameters: { type: 'object', properties: { command: { type: 'string' } } },
+    },
+  };
+  const messages = [];
+  for (let i = 0; i < 6; i += 1) {
+    messages.push({ role: 'user', content: long(`问题${i}`, 2000) });
+    messages.push({ role: 'assistant', content: long(`回答${i}`, 2000) });
+  }
+  messages.push({ role: 'user', content: '跑个命令' });
+
+  const { prompt } = buildPrompt({ messages, tools: [toolSchema] });
+  assert.ok(prompt.length > TIGHT_BUDGET, `这个用例必须真的触发拆分（prompt ${prompt.length} ≤ ${TIGHT_BUDGET}）`);
+
   const plan = planOverflow(prompt, { maxChars: TIGHT_BUDGET });
-  const text = plan.attachment.buffer.toString('utf8');
+  assert.ok(plan.attachment, '超限后应该产生附件');
+
+  // 工具声明在正文里 —— 模型必须看得到 schema 才能正确调用
+  assert.match(plan.prompt, /## Tool_functions:/, '正文里必须有 ## Tool_functions 段');
+  assert.ok(plan.prompt.includes('TOOLMARK'), '工具声明的具体内容必须留在正文');
+
+  // 也不该偷偷挪进附件（那样模型读不到 schema）
+  const attachmentText = plan.attachment.buffer.toString('utf8');
+  assert.ok(!attachmentText.includes('TOOLMARK'), '工具声明不应出现在附件里');
+
+  // 诊断信息要能看出挪走了哪些段
+  assert.ok(Array.isArray(plan.attachment.moved), 'attachment.moved 应给出挪走的段');
+  assert.ok(
+    !plan.attachment.moved.some((m) => m.kind === 'Tool_functions'),
+    '挪走清单里绝不能出现 Tool_functions',
+  );
 
   assert.ok(plan.prompt.length <= TIGHT_BUDGET, `正文超限: ${plan.prompt.length} > ${TIGHT_BUDGET}`);
-  assert.ok(plan.prompt.includes(SPECIAL_TOKENS_HEADER.trim()));
-  assert.match(plan.prompt, /## CONTEXT_ATTACHMENT:/);
-  assert.ok(!plan.prompt.includes('BIGTOOLS'), '工具声明应该进附件');
-  assert.match(text, /BIGTOOLS/);
 });
 
 test('最后一段自己就超长：保留尾部，前面进附件', () => {

@@ -16,7 +16,8 @@ import { PromptTooLongError } from '../errors.mjs';
  *   不切碎单条消息；
  * - **自带协议提示词永远留在正文**：模型要先看到工具调用格式约定；
  * - 保留**最新的**段落（真正要回答的问题在最后），较早的进附件；
- * - 空间不够时，连工具声明和客户端 system 提示也可以移进附件（先移最靠前的）；
+ * - 空间不够时，客户端 system 提示可以移进附件（先移最靠前的），
+ *   但**工具声明永远不挪** —— 挪进附件后模型看不到 schema，只能凭猜拼参数；
  * - 万一最后一段自己就超长，保留它的尾部，前面部分进附件；
  * - 正文再留一点余量（reserve），给重试时的额外约束文案用。
  */
@@ -64,26 +65,36 @@ export function planOverflow(prompt, options = {}) {
   const noteLength = buildNote(PLACEHOLDER, dialogs.length).length;
   /** 已移进附件的块（保持原始顺序，先 head 后 dialog） */
   const removed = [];
-  let movedHead = 0;
+  /** 已挪走的 head 块下标（Tool_functions 永远不会进来） */
+  const removedHead = new Set();
 
-  const budgetNow = () => {
-    const inlineHead =
-      header.length +
-      protocol.text.length +
-      headBlocks.slice(movedHead).reduce((sum, block) => sum + block.text.length, 0);
-    return maxChars - reserve - inlineHead - noteLength;
-  };
+  const inlineHeadChars = () =>
+    header.length +
+    protocol.text.length +
+    headBlocks.reduce(
+      (sum, block, i) => (removedHead.has(i) ? sum : sum + block.text.length),
+      0,
+    );
 
-  // 自带协议提示词之后的 system / 工具声明：正文空间不够时按从前往后的顺序挪进附件
-  while (movedHead < headBlocks.length && budgetNow() < minDialogChars) {
-    removed.push(headBlocks[movedHead]);
-    movedHead += 1;
+  const budgetNow = () => maxChars - reserve - inlineHeadChars() - noteLength;
+
+  // 自带协议提示词之前的 system：正文空间不够时按从前往后的顺序挪进附件。
+  //
+  // 工具声明（Tool_functions）**永远不挪**：挪进附件后模型在正文里看不到工具 schema，
+  // 只能凭猜拼参数（实测会发出缺必填字段的调用），最后干脆停摆。
+  // 真放不下就让它落到下面的 PromptTooLongError，提示压缩工具声明或减少工具数量。
+  for (let i = 0; i < headBlocks.length && budgetNow() < minDialogChars; i += 1) {
+    if (headBlocks[i].kind === 'Tool_functions') continue;
+    removed.push(headBlocks[i]);
+    removedHead.add(i);
   }
 
   const budget = budgetNow();
   if (budget <= 0) {
     throw new PromptTooLongError(
-      `system / 工具声明太长：正文可用空间只剩 ${budget} 字符（上限 ${maxChars}），无法保留任何对话内容`,
+      `工具声明/system 太长：正文可用空间只剩 ${budget} 字符（上限 ${maxChars}），无法保留任何对话内容。` +
+        '工具声明不会被挪进附件（否则模型看不到 schema 会乱调工具）；' +
+        '请压缩工具声明（减少工具数量 / 精简描述与参数），或调大 MAX_PROMPT_CHARS。',
     );
   }
 
@@ -140,7 +151,12 @@ export function planOverflow(prompt, options = {}) {
   const attachmentText = `${buildAttachmentTitle(removedCount)}${attachmentBody}`;
   const name = fileNameFor(attachmentText);
   const note = buildNote(name, removedCount);
-  const inline = `${header}${protocol.text}${note}${makeTail(name)}`;
+  const inlineHeadText = headBlocks
+    .filter((_, index) => !removedHead.has(index))
+    .map((block) => block.text)
+    .join('');
+
+  const inline = `${header}${inlineHeadText}${protocol.text}${note}${makeTail(name)}`;
 
   if (inline.length > maxChars) {
     throw new PromptTooLongError(
@@ -156,6 +172,9 @@ export function planOverflow(prompt, options = {}) {
       buffer: Buffer.from(attachmentText, 'utf8'),
       chars: attachmentText.length,
       sections: removedCount,
+      // 诊断：到底把哪些段挪进了附件。工具声明一旦被挪走，模型会失去工具格式约定，
+      // 表现为乱调工具（参数结构错、漏必填字段），这里要能一眼看出来。
+      moved: removed.map((block) => ({ kind: block.kind, chars: block.text.length })),
     },
   };
 }
