@@ -196,6 +196,9 @@ deepseek_hash.go         DeepSeekHashV1（Keccak-f 跳过 round 0）
 deepseek_pow.go          前缀预计算 + 多 worker 搜索 + header 组装
 deepseek_keccak_arm64.*  ARMv8.2 SHA3 汇编 Keccak（约 1.6x）
 scripts/                 auth / server-ctl / build-pow / smoke / package / test（跨平台跑测试）
+scripts/bench-hotpaths.mjs  Node 侧热路径基准（每请求/每帧/每 chunk 各多少 ms，见 §16.13）
+scripts/bench-go-ipc.mjs    Node ↔ Go 子进程 IPC 成本探针（同上）
+cmd/ipc-probe/          IPC 探针程序（**不是产品代码**，只给 §16.13 提供可复现的测量）
 test/                    node:test 用例 + fake-deepseek 假网页 + 浏览器 helper
 ```
 
@@ -698,6 +701,9 @@ if (!sent && this.lastSendAt === slotAt) {
 还会把"同步、可预测"的 SSE 时序变成"异步、可乱序"。
 
 真正值得做的是修掉 `ToolMarkupStreamFilter` 的 O(n²)（见 §10.2），**已落地**。
+
+> 同一套经济学对「Go 子进程」也成立，而且更严格（还要多一次跨进程拷贝）。
+> 完整的实测数据与判据见 **§16.13**：按帧/按 chunk 的路径迁过去会慢 2–123 倍。
 
 Go/PoW 侧：`POW_WORKERS` 现在能真正下发到 `ds-pow` 子进程了（之前是死配置）。
 高并发时把它调小反而更好——N 个并发求解各起 `NumCPU` 个 goroutine 会互相抢核。
@@ -2240,7 +2246,7 @@ DNS 解析后的 IP 校验、连接期再校验（防 rebinding）、不跟随�
 
 ### 16.8 优化性能
 
-先定位是**哪一段**：
+先定位是**哪一段**（用 `npm run bench` 量，别靠猜 —— 实测数字见 §16.13）：
 
 | 现象 | 可能位置 | 手段 |
 |---|---|---|
@@ -2422,6 +2428,81 @@ npm run admin:verify       # 真实浏览器逐页验证（需服务在跑）
 > 所以想省体积必须把 text-field / select / menu-item / switch **四个一起去掉**；
 > 只去掉 text-field 几乎不省，因为 select 又把它拉回来了。
 > 做体积实验时如果发现"删了没变"，先查这种隐式依赖，不要怀疑打包器。
+
+### 16.13 要不要把这段逻辑迁到 Go（决策记录 + 实测）
+
+这个问题会被反复提出来（"Node 慢，Go 快"）。§6.5 对 `worker_threads` 已经给过一次否定结论，
+同一个经济学对 **Go 子进程**同样成立，而且更严格：Go 还要多一次**跨进程字符串拷贝**。
+
+**判据只有一条不等式**：
+
+```
+JS 单次耗时  >  IPC 往返 + Go 单次耗时        （且必须「每请求一次」，不能按帧/按 chunk）
+```
+
+两边的数字都可以自己量：
+
+```bash
+npm run bench        # Node 侧各热路径单次耗时（scripts/bench-hotpaths.mjs）
+npm run bench:ipc    # Node ↔ Go 子进程往返成本（scripts/bench-go-ipc.mjs + cmd/ipc-probe）
+```
+
+#### 实测一：Node 侧热路径（Windows 11 / Node 24.22，7 次中位数）
+
+| 环节 | 单次 | 频次 | 单次平均 |
+|---|---|---|---|
+| `ToolMarkupStreamFilter` 195KB / 782 chunk | 26.3 ms | 每 chunk | **34 µs** |
+| `createSseParser` 449KB / 5000 帧 | 9.5 ms | 每 4KB 包 | **87 µs** |
+| `applyPatch` + tracker 5000 帧 | 8.0 ms | 每帧 | **1.6 µs** |
+| `estimateTokens` 100k 字符 | 2.83 ms | 每请求 2 次 | 2.8 ms |
+| `planOverflow` 155k 字符 | 2.53 ms | 仅超长请求 | 2.5 ms |
+| `buildPrompt` 100k 字符 | 1.16 ms | 每请求 | 1.2 ms |
+| `reconcileStreamedText` 176KB→195KB | 0.25 ms | 每请求收尾 | 0.25 ms |
+
+#### 实测二：Node ↔ Go 的 IPC 成本
+
+| payload | 纯 IPC 往返 | Go 数 token（含 IPC） | JS 数 token | 判定 |
+|---|---|---|---|---|
+| 空 | 0.197 ms | 0.219 ms | 0.001 ms | — |
+| 10KB | 0.343 ms | 0.493 ms | 0.140 ms | Go 更慢 |
+| 100KB | 1.282 ms | 2.193 ms | 0.759 ms | **Go 慢 1.4 ms** |
+| 200KB | 1.660 ms | 3.878 ms | 1.654 ms | **Go 慢 2.2 ms** |
+
+#### 结论：这个项目里没有该迁的 Node 热路径
+
+- **按帧 / 按 chunk 的路径（占 CPU 的绝大部分）**：单次 1.6–87 µs，而 IPC 下限 197 µs ——
+  迁过去慢 **2–123 倍**。以流式过滤器为例：782 chunk × 0.197 ms ≈ **154 ms**，
+  而它现在总共只要 26 ms。
+- **每请求一次的批量路径**：100KB 的往返要 1.28 ms，已经超过 JS 自己算的成本；
+  只有 `estimateTokens` 在 100k 字符时勉强能打平，收益 ~1 ms/请求（不到总延迟的 0.1%）。
+- **唯一满足不等式的还是 PoW**：单次 20–30 ms CPU、每请求一次、payload 只有几百字节 ——
+  它本来就在 Go 里，而且稳态下还是**预解**的（`timings.sessionAndPowMs ≈ 0`）。
+
+#### 案例：把"该优化"错当成"该换语言"
+
+`estimateTokens` 原来用 `for (const ch of text)` 遍历 —— 字符串迭代器会为每个码点
+分配一个临时字符串。10 万字符实测 **3.26 ms**，而同样的语义用 `charCodeAt` 扫描
+（手动跳过代理对）只要 **0.85 ms**，**3.8× 提升、零 IPC、零新进程**。
+`test/token-estimate.test.mjs` 用"与按码点遍历的参考实现逐例一致"锁住了语义等价
+（含 emoji、增补平面、孤立代理）。
+
+> 教训：先问"这段代码是不是写笨了"，再问"是不是该换语言"。前者通常 10 行就能拿到
+> 后者 3 倍的收益，而且不用付进程边界、部署、回退、双份实现维护的代价。
+
+#### 什么情况下答案会变
+
+| 情况 | 会不会值得迁 |
+|---|---|
+| 单次 ≥10 ms CPU、每请求一次、payload < 1 KB | ✅ 值得（PoW 就是这一类） |
+| 能把**整条流水线**一起搬走（不是搬一段函数） | ✅ 值得 —— 边界从"每 chunk"变成"每请求"，IPC 成本被摊掉 |
+| 按帧 / 按 chunk 的字符串处理 | ❌ 永远不值得，IPC 比计算贵 2–123 倍 |
+| 只是想让它更快 | ⚠️ 先看算法（见上面 `estimateTokens` 的案例） |
+
+唯一真正可能值一次大改的是**把 direct 引擎的整条流循环搬进 Go**
+（fetch 上游 → patch 解析 → 协议过滤 → 输出已清洗的增量）。按上表估算能省
+~35 ms CPU / 200 KB 响应，代价是要在 Go 里重新实现 `applyPatch` / `createTextTracker` /
+`ToolMarkupStreamFilter` / `reconcileStreamedText` 四块与不变量 I2/I4/I6 强耦合的逻辑，
+且现有 372 条测试全部是 JS 侧的黑盒 —— **收益 1%、风险高**，暂不做。
 
 ---
 
