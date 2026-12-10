@@ -1501,6 +1501,15 @@ ApiError(status, message, {type, code, param})
 > 需要构建产物才能验的东西，放进**脚本**（`scripts/verify-*.mjs`）而不是 `npm test`；
 > 脚本里也要先检查产物是否存在再报错，别直接抛 `ENOENT`。
 
+**别在测试里等一个 `unref()` 的 timer。** 这类 timer 的语义是「不要为了它吊住进程」
+（`semaphore.mjs` 的排队超时就是），生产上 HTTP server 撑着事件循环所以照样触发；
+但测试进程里它可能是**唯一**句柄，unref 之后事件循环直接排空，node:test 会判定
+`event loop has already resolved` 并把用例标成 `cancelledByParent`。
+
+这个问题**只在 Linux 上必现**（Windows 上恰好有残留句柄兜住，本地一直绿），
+CI 第一次跑就抓出来了（`test/semaphore.test.mjs`）。正确写法是自己持有一个普通
+timer 撑到断言结束、用完 `clearTimeout`；不要改成去掉 `unref()`，那会改变生产语义。
+
 ### 14.2 运行
 
 ```bash

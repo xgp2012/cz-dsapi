@@ -110,7 +110,27 @@ test('已 aborted 的 signal 直接 reject，不入队', async () => {
 test('排队超时会 reject 且不占名额', async () => {
   const sem = new Semaphore(1, 5);
   const release = await sem.acquire();
-  await assert.rejects(sem.acquire({ timeoutMs: 20 }), (err) => err.code === 'queue_timeout');
+
+  /*
+   * 排队超时用的是 **unref 的 timer**（`semaphore.mjs` 里 `timer.unref()`），
+   * 语义是「别为了一个排队超时把进程吊住」—— 生产上 HTTP server 自己撑着事件循环，
+   * 所以它照样会触发。
+   *
+   * 但测试进程里没有别的东西撑事件循环：这个 timer 是唯一句柄，unref 之后
+   * 事件循环直接排空，node:test 判定 `event loop has already resolved`，
+   * 把用例标成 cancelledByParent。**Linux 上必现**（Windows 上恰好有残留句柄
+   * 兜住了，所以本地一直绿 —— CI 第一次跑就把它抓出来了）。
+   *
+   * 所以这里自己持有一个普通 timer 撑到断言结束，用完清掉。
+   * 这不是在绕过问题：它恰好说明了「unref 的语义是依赖调用方还活着」。
+   */
+  const keepAlive = setTimeout(() => {}, 1_000);
+  try {
+    await assert.rejects(sem.acquire({ timeoutMs: 20 }), (err) => err.code === 'queue_timeout');
+  } finally {
+    clearTimeout(keepAlive);
+  }
+
   assert.equal(sem.pending, 0);
   release();
   assert.equal(sem.active, 0);
