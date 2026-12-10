@@ -46,7 +46,7 @@ export default function Settings() {
 
   /**
    * 按后端 schema 里的 group 字段分组渲染。
-   * 52 项平铺成一列太难找，分组后每组之间还有小标题。
+   * 56 项平铺成一列太难找，分组后每组之间还有小标题。
    * 组顺序按 schema 里首次出现的顺序（也就是后端的排列顺序），不另立一套。
    */
   const groups = useMemo(() => {

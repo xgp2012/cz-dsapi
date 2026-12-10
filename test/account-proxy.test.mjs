@@ -62,7 +62,7 @@ test('号池：坏代理只 warn 并当作直连，不拖垮整个服务', () =>
   const { log, warns } = quietLogger();
   const pool = new AccountPool({
     tokens: ['token-aaaaaaaaaaaa', 'token-bbbbbbbbbbbb'],
-    proxies: ['socks5://127.0.0.1:1080', 'http://10.0.0.9:8080'],
+    proxies: ['ftp://127.0.0.1:21', 'http://10.0.0.9:8080'],
     dataDir: tmpDir(),
     logger: log,
   });

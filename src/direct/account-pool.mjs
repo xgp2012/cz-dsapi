@@ -54,6 +54,13 @@ export class AccountPool {
        * 上传附件四个请求必须走同一个出口。
        */
       proxy: parseProxySafe(proxies[index], index, this.log),
+      /**
+       * 这个出口是「人配的」还是「代理池分的」。
+       *
+       * 区别在于：人配的（auth.json / DEEPSEEK_PROXIES）**永远不被代理池覆盖**；
+       * 池子分的可以在刷新时被换掉，失败时也要回报给池子冷却。
+       */
+      explicitProxy: Boolean(proxies[index]),
       deviceId: loadDeviceId(dataDir, token),
       /** 预解好的 PoW：数组，每个请求取走一个（并发时才能各自拿到，只留一个会立刻被抢空） */
       powPool: [],

@@ -1,0 +1,242 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { maskProxy, parseProxy } from './proxy.mjs';
+
+/**
+ * 代理池：从「列表来源」拉一批代理，探活后分给号池里的账号。
+ *
+ * ## 它解决什么
+ *
+ * 手工给每个号配一个代理，账号一多就变成运维负担；而且代理会死，死了要人工换。
+ * 池子做三件事：**定期拉列表 → 探活 → 稳定分配**。
+ *
+ * ## 它不解决什么（重要）
+ *
+ * 池子**不会**让"公共免费代理"变得可用。免费代理列表的真实情况是：
+ *   - 存活率极低（大量条目连不上，或者连上就断），
+ *   - 出口 IP 早已被打烂，风控看到的是"一堆代理 IP 在轮流访问同一个账号"，
+ *     比固定家宽 IP 更像机器人 —— 也就是**更容易被封**，与防封目标相反；
+ *   - 稳定性差到会让「同一账号的四个请求走同一出口」这条不变量（I12）频繁失效。
+ *
+ * 所以默认**不内置任何公共列表地址**。`sources` 必须由部署者自己给：
+ * 自建代理、付费代理商的 API、内网清单都行。文档里写清了这一点（§6.7）。
+ *
+ * ## 分配策略：稳定优先，失败才换
+ *
+ * `assign(index)` 用 `healthy[index % healthy.length]` —— 同一个号在池子不变时
+ * **永远拿到同一个出口**。这是刻意的：出口 IP 频繁变化本身就是风控特征
+ * （和 §16.11 里"设备画像长期自洽"同一个理由）。只有该代理冷却时才顺延到下一个。
+ */
+
+/** 一行里可能是 `host:port`、`scheme://...`、带凭据、带注释、带引号 */
+export function parseProxyList(text) {
+  const out = [];
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+    // 常见列表格式：`1.2.3.4:8080`、`http://1.2.3.4:8080`、`socks5://u:p@h:1080`、
+    // 以及 CSV 里带逗号的情况（取第一个字段）
+    line = line.replace(/^["']|["',]+$/g, '').trim();
+    if (line.includes(',')) line = line.split(',')[0].trim();
+    if (!line) continue;
+    // 明显不是代理的行（比如 HTML 片段、表头）直接跳过，别让整批失败
+    if (!/^[a-z0-9]+:\/\//i.test(line) && !/^[\w.-]+:\d{1,5}$/.test(line)) continue;
+    out.push(line);
+  }
+  return [...new Set(out)];
+}
+
+export class ProxyPool {
+  /**
+   * @param {{
+   *   sources: string[],                    // http(s) URL 或本地文件路径
+   *   probe: (proxy: object) => Promise<{ok: boolean, ms: number, error?: string}>,
+   *   logger: object,
+   *   refreshMs?: number,
+   *   maxSize?: number,
+   *   probeConcurrency?: number,
+   *   fetchImpl?: typeof fetch,
+   * }} options
+   */
+  constructor({
+    sources = [],
+    probe,
+    logger,
+    refreshMs = 15 * 60_000,
+    maxSize = 50,
+    probeConcurrency = 6,
+    fetchImpl = globalThis.fetch,
+    onRefresh = null,
+  }) {
+    this.sources = sources.filter(Boolean);
+    this.probe = probe;
+    this.log = logger;
+    this.refreshMs = Math.max(60_000, Number(refreshMs) || 15 * 60_000);
+    this.maxSize = Math.max(1, Number(maxSize) || 50);
+    this.probeConcurrency = Math.max(1, Number(probeConcurrency) || 6);
+    this.fetchImpl = fetchImpl;
+    /** 刷新成功后回调（引擎用它把新出口分给账号） */
+    this.onRefresh = onRefresh;
+
+    /** 最近一次刷新得到的可用代理（按探活耗时升序，快的优先） */
+    this.healthy = [];
+    /** 冷却中的代理：label → 恢复时间戳 */
+    this.cooldowns = new Map();
+    /** 诊断：上次刷新拉了多少、探活通过多少、失败原因 */
+    this.lastRefreshAt = 0;
+    this.lastError = null;
+    this.candidates = 0;
+    this.timer = null;
+    this.refreshing = null;
+  }
+
+  get enabled() {
+    return this.sources.length > 0;
+  }
+
+  /** 拉列表 → 去重 → 限量 → 探活 → 更新 healthy */
+  async refresh() {
+    if (!this.enabled) return { ok: false, reason: 'no_sources' };
+    // 并发调用共享同一次刷新，别把同一个列表拉两遍
+    if (this.refreshing) return this.refreshing;
+
+    this.refreshing = (async () => {
+      const startedAt = Date.now();
+      const candidates = [];
+      const errors = [];
+
+      for (const source of this.sources) {
+        try {
+          const text = await this.#readSource(source);
+          candidates.push(...parseProxyList(text));
+        } catch (err) {
+          errors.push(`${source}: ${err.message}`);
+        }
+      }
+
+      const unique = [...new Set(candidates)].slice(0, this.maxSize);
+      this.candidates = unique.length;
+
+      const parsed = [];
+      for (const raw of unique) {
+        try {
+          parsed.push(parseProxy(raw));
+        } catch (err) {
+          errors.push(`${raw}: ${err.message}`);
+        }
+      }
+
+      const results = [];
+      await this.#forEachLimited(parsed, this.probeConcurrency, async (proxy) => {
+        const res = await this.probe(proxy).catch((err) => ({ ok: false, error: err.message }));
+        if (res.ok) results.push({ proxy, ms: res.ms ?? 0 });
+      });
+
+      results.sort((a, b) => a.ms - b.ms);
+      const before = this.healthy.length;
+      this.healthy = results.map((r) => r.proxy);
+      this.lastRefreshAt = Date.now();
+      this.lastError = errors.length ? errors.slice(0, 5).join('；') : null;
+
+      this.log.info(
+        `代理池刷新完成：候选 ${this.candidates} 个，可用 ${this.healthy.length} 个` +
+          `（${Date.now() - startedAt}ms）`,
+      );
+      if (!this.healthy.length && this.candidates) {
+        this.log.warn('代理池里没有可用代理，账号会回落到直连（等于所有号共用本机出口）');
+      } else if (before === 0 && this.healthy.length) {
+        this.log.info(`代理池首次可用：${this.healthy.length} 个出口`);
+      }
+      if (this.lastError) this.log.warn(`代理池部分来源失败：${this.lastError}`);
+      try {
+        this.onRefresh?.();
+      } catch (err) {
+        this.log.warn(`代理池刷新回调失败：${err.message}`);
+      }
+      return { ok: true, healthy: this.healthy.length, candidates: this.candidates };
+    })().finally(() => {
+      this.refreshing = null;
+    });
+
+    return this.refreshing;
+  }
+
+  async #readSource(source) {
+    if (/^https?:\/\//i.test(source)) {
+      // 注意：这是**部署者配置**的地址，不是客户端可控输入，所以不走 net-guard
+      // 的私网拦截（内网自建清单是合理用法）。风险与 baseUrl 同级。
+      const res = await this.fetchImpl(source, { signal: AbortSignal.timeout(15_000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.text();
+    }
+    return fs.readFileSync(path.resolve(source), 'utf8');
+  }
+
+  async #forEachLimited(items, limit, fn) {
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      for (;;) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= items.length) return;
+        await fn(items[index]);
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  /**
+   * 给第 index 个账号分配出口。
+   *
+   * 稳定优先：池子不变时同一个号永远拿到同一个代理；代理在冷却时才顺延。
+   * 池子为空返回 null（调用方回落到直连 / 手工配置）。
+   */
+  assign(index, now = Date.now()) {
+    if (!this.healthy.length) return null;
+    const count = this.healthy.length;
+    for (let i = 0; i < count; i += 1) {
+      const proxy = this.healthy[(index + i) % count];
+      const until = this.cooldowns.get(proxy.label) ?? 0;
+      if (until <= now) return proxy;
+    }
+    return null; // 全在冷却
+  }
+
+  /** 某个出口失败：冷却一段时间（默认 5 分钟），下次刷新前不再分给它 */
+  markFailed(proxy, ms = 5 * 60_000) {
+    if (!proxy) return;
+    this.cooldowns.set(proxy.label, Date.now() + ms);
+  }
+
+  start() {
+    if (!this.enabled || this.timer) return;
+    // 启动即刷新一次；之后定时。unref 保证不阻止进程退出（和探活循环一致）。
+    this.refresh().catch((err) => this.log.warn(`代理池首次刷新失败：${err.message}`));
+    this.timer = setInterval(() => {
+      this.refresh().catch((err) => this.log.warn(`代理池刷新失败：${err.message}`));
+    }, this.refreshMs);
+    this.timer.unref?.();
+  }
+
+  stop() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  status() {
+    const now = Date.now();
+    return {
+      enabled: this.enabled,
+      sources: this.sources.length,
+      candidates: this.candidates,
+      healthy: this.healthy.length,
+      cooling: [...this.cooldowns.values()].filter((until) => until > now).length,
+      lastRefreshAt: this.lastRefreshAt || null,
+      lastError: this.lastError,
+      refreshMs: this.refreshMs,
+      // 只暴露打码后的出口，凭据不出网
+      proxies: this.healthy.slice(0, 20).map((proxy) => maskProxy(proxy)),
+    };
+  }
+}

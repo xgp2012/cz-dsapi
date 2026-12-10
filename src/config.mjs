@@ -203,6 +203,22 @@ export function loadConfig(rawEnv = process.env) {
       // 每个账号同时在途的请求上限：0 = 不限（纯轮询）。
       // 号池只有一个号时它不起作用；多个号时它把并发摊开，避免全压在一个号上撞风控。
       maxInflightPerAccount: int(env.MAX_INFLIGHT_PER_ACCOUNT, 0),
+      /**
+       * 代理池（见 §6.7）：从若干「列表来源」拉一批代理，探活后分给账号。
+       *
+       * 刻意**不内置任何公共免费代理列表**：免费代理存活率极低、出口 IP 早已被打烂，
+       * 风控看到的是"一堆代理 IP 轮流访问同一个账号"，比固定家宽 IP 更像机器人。
+       * sources 必须由部署者给（自建 / 付费代理商 API / 内网清单）。
+       */
+      proxyPool: {
+        sources: String(env.DEEPSEEK_PROXY_POOL_SOURCES || '')
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        refreshMs: int(env.PROXY_POOL_REFRESH_MS, 15 * 60_000),
+        maxSize: int(env.PROXY_POOL_MAX, 50),
+        probeConcurrency: int(env.PROXY_POOL_PROBE_CONCURRENCY, 6),
+      },
     },
     deepseek: {
       baseUrl,

@@ -56,7 +56,9 @@ test('parseProxy：http / https / 省略协议 / 带凭据', () => {
 });
 
 test('parseProxy：拒绝不支持的协议与坏端口', () => {
-  assert.throws(() => parseProxy('socks5://127.0.0.1:1080'), /不支持的代理协议/);
+  // SOCKS 已经支持了（见 test/proxy-protocols.test.mjs），这里用真正不支持的协议
+  assert.throws(() => parseProxy('ftp://127.0.0.1:21'), /不支持的代理协议/);
+  assert.throws(() => parseProxy('socks3://127.0.0.1:1080'), /不支持的代理协议/);
   assert.throws(() => parseProxy('socks://127.0.0.1:1080'), /不支持的代理协议/);
   assert.throws(() => parseProxy('http://host:99999'), /端口/);
   assert.throws(() => parseProxy('http://'), /无法解析|缺少主机名/);

@@ -13,7 +13,8 @@ import {
   typingDelayFor,
 } from './fingerprint.mjs';
 import { PowSolver } from './pow.mjs';
-import { destroyProxyAgents, proxyFetch } from './proxy.mjs';
+import { destroyProxyAgents, probeProxy, proxyFetch } from './proxy.mjs';
+import { ProxyPool } from './proxy-pool.mjs';
 import { applyPatch, collectText, createSseParser, createStreamState, createTextTracker } from './stream.mjs';
 
 const COMPLETION_PATH = '/api/v0/chat/completion';
@@ -131,6 +132,30 @@ export class DirectEngine {
       logger,
       maxInflightPerAccount: config.direct.maxInflightPerAccount,
     });
+
+    /**
+     * 代理池（可选）：从配置的列表来源拉代理、探活后分给「没手工配代理」的账号。
+     *
+     * 三个刻意的取舍：
+     *   1. 人配的出口（auth.json / DEEPSEEK_PROXIES）永远优先，池子不覆盖；
+     *   2. 分配是**稳定**的（同一号在池子不变时拿同一个出口）—— 出口频繁变化
+     *      本身就是风控特征；
+     *   3. 探活只做「连上 + TLS 握手」，不发 HTTP 请求 —— 后台定时任务不该制造消息流量。
+     */
+    this.proxyPool = null;
+    const poolConfig = config.direct.proxyPool;
+    if (poolConfig?.sources?.length) {
+      this.proxyPool = new ProxyPool({
+        sources: poolConfig.sources,
+        probe: (proxy) => probeProxy(proxy, this.#upstreamTarget()),
+        logger: logger.child('proxy-pool'),
+        refreshMs: poolConfig.refreshMs,
+        maxSize: poolConfig.maxSize,
+        probeConcurrency: poolConfig.probeConcurrency,
+        onRefresh: () => this.#applyPoolProxies(),
+      });
+      this.proxyPool.start();
+    }
     // 显式把 POW_WORKERS 下发给求解器：.env 里的值原来永远到不了子进程（死配置）。
     // powWorkers = 0 表示不设置，交给 Go 用 runtime.NumCPU()。
     const powEnv = { ...process.env };
@@ -201,11 +226,15 @@ export class DirectEngine {
       queued: 0,
       token: this.tokens.length > 0,
       accounts: this.pool.status(),
+      // 代理池状态（没配来源时为 null）：健康数 / 冷却数 / 上次刷新 / 最近错误，
+      // 以及**打码后**的出口列表 —— 排查「为什么这个号走了直连」时看这里。
+      proxyPool: this.proxyPool?.status() ?? null,
     };
   }
 
   async close() {
     this.closed = true;
+    this.proxyPool?.stop();
     this.pool.close();
     this.pow.close();
     // 隧道 socket 也要一起拆掉，否则关服务后还挂着到代理的长连接
@@ -373,6 +402,11 @@ export class DirectEngine {
 
           if (partialOutput) throw err;
           if (attempt >= maxAttempts) throw err;
+          // 池子分的出口失败也要记账：冷却它，下次刷新前不再分给这个号，
+          // 免得一个坏出口把整个号池拖成"每次请求先失败一次"。
+          if (this.proxyPool && !account.explicitProxy && account.proxy) {
+            this.proxyPool.markFailed(account.proxy);
+          }
           // 池里还有别的号：换一个继续，但**不要**在同一个毫秒就发出去。
           // 「A 被限流 → B 立刻发消息」是同 IP 多号最明显的关联特征，
           // 真人换号/等待后重试不会与故障发生在同一瞬间。
@@ -422,6 +456,33 @@ export class DirectEngine {
    */
   #request(account, url, init) {
     return account.proxy ? proxyFetch(account.proxy, url, init) : fetch(url, init);
+  }
+
+  /** 上游 host:port（代理探活用它做 TLS 握手，不发 HTTP 请求） */
+  #upstreamTarget() {
+    const url = new URL(this.baseUrl);
+    return { host: url.hostname, port: Number(url.port || 443) };
+  }
+
+  /**
+   * 把代理池里的出口分给「没有手工配代理」的账号。
+   *
+   * 分配是**稳定**的（见 proxy-pool.mjs#assign）：池子不变时同一个号拿到同一个出口。
+   * 人配的出口（auth.json / DEEPSEEK_PROXIES）永远优先 —— 池子只是补空缺，
+   * 不覆盖运维显式指定的东西。
+   */
+  #applyPoolProxies() {
+    if (!this.proxyPool) return;
+    let assigned = 0;
+    for (const account of this.pool.accounts) {
+      if (account.explicitProxy) continue;
+      const proxy = this.proxyPool.assign(account.index);
+      if (proxy && proxy !== account.proxy) {
+        account.proxy = proxy;
+        assigned += 1;
+      }
+    }
+    if (assigned) this.log.info(`代理池已分配给 ${assigned} 个账号（其余沿用直连或手工配置）`);
   }
 
   async #run({ account, prompt, thinking, search, refFileIds = [], signal, onDelta, onThinking, startedAt }) {

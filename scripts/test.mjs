@@ -64,7 +64,15 @@ function runNode({ files: subset, concurrency }) {
   return new Promise((resolve) => {
     const child = spawn(
       process.execPath,
-      ['--test', `--test-concurrency=${concurrency}`, ...extra, ...subset],
+      [
+        '--test',
+        `--test-concurrency=${concurrency}`,
+        // 单测超时兜底：一个忘了关的 server / 悬挂的 socket 会让整个文件永远挂住，
+        // CI 上表现为"卡到超时"，看不到是哪条用例。60s 远大于最慢的浏览器用例（~15s）。
+        '--test-timeout=60000',
+        ...extra,
+        ...subset,
+      ],
       { cwd: root, stdio: 'inherit' },
     );
     child.on('exit', (code2, signal) => {

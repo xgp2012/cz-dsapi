@@ -109,6 +109,18 @@ export const ENV_SCHEMA = [
   /* ------------------------ 号池与限流 ------------------------ */
   { key: 'MAX_INFLIGHT_PER_ACCOUNT', group: '号池与限流', label: '单号并发上限', type: 'number', min: 0, help: '0 = 不限（纯轮询）；多号时把并发摊开，避免全压一个号撞风控' },
   { key: 'MAX_COOLDOWN_WAIT_MS', group: '号池与限流', label: '冷却最长等待（毫秒）', type: 'number', min: 0, help: '超过就直接返回 429，不再等' },
+
+  /* ------------------------ 出口代理池 ------------------------ */
+  {
+    key: 'DEEPSEEK_PROXY_POOL_SOURCES',
+    group: '号池与限流',
+    label: '代理池来源',
+    type: 'text',
+    help: '逗号分隔的 URL 或本地文件路径（每行一个代理）。留空 = 不用池子；不内置公共免费列表',
+  },
+  { key: 'PROXY_POOL_REFRESH_MS', group: '号池与限流', label: '代理池刷新间隔（毫秒）', type: 'number', min: 60000, help: '下限 1 分钟' },
+  { key: 'PROXY_POOL_MAX', group: '号池与限流', label: '代理池候选上限', type: 'number', min: 1, help: '每次最多取多少个候选去探活' },
+  { key: 'PROXY_POOL_PROBE_CONCURRENCY', group: '号池与限流', label: '代理探活并发', type: 'number', min: 1, help: '同时探活几个；太大会打满本机连接数' },
   { key: 'RATE_LIMIT_ENABLED', group: '号池与限流', label: '入口限流', type: 'boolean', help: '按客户端 IP 的令牌桶，流量还没打到上游就先挡' },
   { key: 'RATE_LIMIT_PER_MINUTE', group: '号池与限流', label: '限流突发数（每分钟）', type: 'number', min: 1 },
   { key: 'RATE_LIMIT_REFILL_PER_SEC', group: '号池与限流', label: '限流补充速率（每秒）', type: 'number', min: 0 },
@@ -823,6 +835,10 @@ export function createAdminHandler({ config, logger, web, server }) {
       ACCOUNT_COOLDOWN_MS: b(config.runtime.accountCooldownMs),
       ACCOUNT_PROBE_INTERVAL_MS: b(config.runtime.accountProbeIntervalMs ?? 0),
       POW_WORKERS: b(config.direct.powWorkers),
+      DEEPSEEK_PROXY_POOL_SOURCES: (config.direct.proxyPool?.sources ?? []).join(','),
+      PROXY_POOL_REFRESH_MS: b(config.direct.proxyPool?.refreshMs),
+      PROXY_POOL_MAX: b(config.direct.proxyPool?.maxSize),
+      PROXY_POOL_PROBE_CONCURRENCY: b(config.direct.proxyPool?.probeConcurrency),
 
       /* 运行与节奏 */
       CONCURRENCY: b(config.runtime.concurrency),
