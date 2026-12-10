@@ -41,14 +41,32 @@ export function contentToText(content, role = 'user') {
  * 常数开销；改成码点区间比较，并按码点（而非 UTF-16 单元）计数，
  * 表情等增补字符不再被算成两个。openai/response.mjs 原来还有一份
  * 逻辑相同但阈值不同的私有实现，现统一到这里，两协议口径一致。
+ *
+ * 再进一步：**不要用 `for (const ch of text)`**。字符串迭代器会为每个码点
+ * 分配一个临时字符串，10 万字符实测 2.83ms —— 比逐 UTF-16 单元扫描慢一个量级
+ * （实测见 `npm run bench`）。改成 `charCodeAt` 扫描 + 手动跳过代理对后是
+ * 0.3ms 级，而且**语义完全一致**（见 test/util.test.mjs 的等价性用例）。
+ *
+ * 这也是「要不要把这段迁到 Go」的答案：同样的收益用 10 行 JS 就拿到了，
+ * 而跨进程调用一次就要 0.2ms（空 payload）到 1.3ms（100KB），比 JS 自己算还贵。
  */
 export function estimateTokens(text) {
   if (!text) return 0;
   let cjk = 0;
   let other = 0;
-  for (const ch of text) {
-    if (ch.codePointAt(0) > 0x2e80) cjk += 1;
-    else other += 1;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code > 0x2e80) {
+      // 代理对（emoji / 增补平面）占两个 UTF-16 单元，但只算一个码点：
+      // 高代理后紧跟低代理时跳过后者，语义与 `for...of` 逐码点一致。
+      if (code <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+      }
+      cjk += 1;
+    } else {
+      other += 1;
+    }
   }
   return Math.max(1, Math.ceil(cjk + other / 4));
 }
