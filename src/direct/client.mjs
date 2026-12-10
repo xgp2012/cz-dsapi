@@ -13,6 +13,7 @@ import {
   typingDelayFor,
 } from './fingerprint.mjs';
 import { PowSolver } from './pow.mjs';
+import { destroyProxyAgents, proxyFetch } from './proxy.mjs';
 import { applyPatch, collectText, createSseParser, createStreamState, createTextTracker } from './stream.mjs';
 
 const COMPLETION_PATH = '/api/v0/chat/completion';
@@ -125,6 +126,7 @@ export class DirectEngine {
 
     this.pool = new AccountPool({
       tokens: this.tokens,
+      proxies: config.deepseek.proxies,
       dataDir: config.dataDir,
       logger,
       maxInflightPerAccount: config.direct.maxInflightPerAccount,
@@ -206,6 +208,8 @@ export class DirectEngine {
     this.closed = true;
     this.pool.close();
     this.pow.close();
+    // 隧道 socket 也要一起拆掉，否则关服务后还挂着到代理的长连接
+    destroyProxyAgents();
   }
 
   /* ------------------------------------------------------------------ *
@@ -408,6 +412,18 @@ export class DirectEngine {
     }
   }
 
+  /**
+   * 发一个上游请求：账号配了代理就走代理，否则走直连。
+   *
+   * 为什么包一层而不是在 4 个调用点各写一次三元表达式：这 4 个请求
+   * （建会话 / 取 PoW / 补全 / 上传附件）**必须走同一个出口**。
+   * 「上传用一个 IP、对话用另一个 IP」本身就是风控最好串的特征，
+   * 也违反不变量 I9 的同一账号语义。集中在这里，新增请求点时不会漏。
+   */
+  #request(account, url, init) {
+    return account.proxy ? proxyFetch(account.proxy, url, init) : fetch(url, init);
+  }
+
   async #run({ account, prompt, thinking, search, refFileIds = [], signal, onDelta, onThinking, startedAt }) {
     const powStart = Date.now();
     // powHeader 必须是 let：40301 重试时要把它置空，逼下一轮重新 fetch+solve，
@@ -464,7 +480,7 @@ export class DirectEngine {
           // 重试消耗掉了之前预解的那个，顺手再预解一个给后续请求。
           this.#prefetchPow(account);
         }
-        const res = await fetch(`${this.baseUrl}${COMPLETION_PATH}`, {
+        const res = await this.#request(account, `${this.baseUrl}${COMPLETION_PATH}`, {
           method: 'POST',
           signal: controller.signal,
           headers: { ...this.#headers(account), 'x-ds-pow-response': header },
@@ -783,7 +799,7 @@ export class DirectEngine {
       locale: 'zh_CN',
       timezoneOffsetSec: -new Date().getTimezoneOffset() * 60,
     });
-    const res = await fetch(`${this.baseUrl}${UPLOAD_PATH}`, {
+    const res = await this.#request(account, `${this.baseUrl}${UPLOAD_PATH}`, {
       method: 'POST',
       headers: { ...uploadHeaders, 'x-ds-pow-response': powHeader },
       body: form,
@@ -860,7 +876,7 @@ export class DirectEngine {
   }
 
   async #createSession(account, signal) {
-    const res = await fetch(`${this.baseUrl}/api/v0/chat_session/create`, {
+    const res = await this.#request(account, `${this.baseUrl}/api/v0/chat_session/create`, {
       method: 'POST',
       headers: this.#headers(account),
       body: '{}',
@@ -881,7 +897,7 @@ export class DirectEngine {
   }
 
   async #fetchChallenge(account, targetPath = COMPLETION_PATH, signal) {
-    const res = await fetch(`${this.baseUrl}/api/v0/chat/create_pow_challenge`, {
+    const res = await this.#request(account, `${this.baseUrl}/api/v0/chat/create_pow_challenge`, {
       method: 'POST',
       headers: this.#headers(account),
       body: JSON.stringify({ target_path: targetPath }),

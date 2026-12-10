@@ -6,7 +6,8 @@ import { ApiError } from '../errors.mjs';
 import { escapeHtml, readJsonBody, requireApiKey, sendHtml, sendJson } from '../http.mjs';
 import { acceptsGzip, planFor } from './static-compress.mjs';
 import { applyEnvMigration, planEnvMigration, readDotEnv } from '../env-migration.mjs';
-import { loadTokens, maskToken, normalizeUserToken, saveTokens } from '../auth.mjs';
+import { loadTokens, loadProxies, maskToken, mergeProxyEdits, normalizeUserToken, saveProxies, saveTokens } from '../auth.mjs';
+import { maskProxy, parseProxy } from '../direct/proxy.mjs';
 import { createEngine } from '../engine.mjs';
 import { modelsResponse } from '../openai/response.mjs';
 import { SETTINGS_FILENAME, loadSettings, saveSettings, settingsWritable } from '../settings-store.mjs';
@@ -273,6 +274,17 @@ export function createAdminHandler({ config, logger, web, server }) {
       return sendJson(res, 200, saveAccounts(body));
     }
 
+    /**
+     * 保存每个账号的出口代理（一行一个，空行 = 直连）。
+     *
+     * 与「保存 token」分开：代理按账号，账号顺序由 token 列表决定；
+     * 混进 append/replace 会变成两套对齐语义，错位就意味着 A 号的流量走了 B 号的出口。
+     */
+    if (route === 'POST /admin/api/accounts/proxies') {
+      const body = await readJsonBody(req, 2 * 1024 * 1024);
+      return sendJson(res, 200, saveAccountProxies(body));
+    }
+
     if (route === 'POST /admin/api/accounts/remove') {
       const body = await readJsonBody(req, 2 * 1024 * 1024);
       return sendJson(res, 200, removeAccount(body));
@@ -356,6 +368,7 @@ export function createAdminHandler({ config, logger, web, server }) {
   function buildAccounts() {
     const status = web.status();
     const saved = loadTokens(config);
+    const proxyMap = loadProxies(config);
     let savedAt = null;
     try {
       savedAt = JSON.parse(fs.readFileSync(authFile, 'utf8')).savedAt ?? null;
@@ -365,7 +378,16 @@ export function createAdminHandler({ config, logger, web, server }) {
     return {
       runtime: status.accounts ?? [],
       poolSize: status.accounts?.length ?? 0,
-      saved: saved.map((token, index) => ({ index: index + 1, token: maskToken(token) })),
+      saved: saved.map((token, index) => ({
+        index: index + 1,
+        token: maskToken(token),
+        // 已保存的出口代理（打码）；null = 直连
+        proxy: maskProxyText(proxyMap.get(token)),
+      })),
+      // 控制台「出口代理」编辑框的初始内容：与已保存 token 同序，一行一个。
+      // **打码回显**（与 API_KEY 同一套约定）：页面在局域网明文 HTTP 下也能打开，
+      // 没有理由把代理密码再抄一份到浏览器里。保存时「带 ***@ 的值」表示没改。
+      proxies: saved.map((token) => maskProxyText(proxyMap.get(token)) ?? ''),
       savedAt,
       authFile,
       engine: status.engine,
@@ -374,6 +396,17 @@ export function createAdminHandler({ config, logger, web, server }) {
       // 有几个号正躺在「停用/冷却」里，控制台可以据此提示"可点立即复检"
       needsProbe: (status.accounts ?? []).filter((a) => a.authFailed || !a.available).length,
     };
+  }
+
+  /** 代理串打码：只保留协议/主机/端口，凭据一律星号 */
+  function maskProxyText(raw) {
+    if (!raw) return null;
+    try {
+      return maskProxy(parseProxy(raw));
+    } catch {
+      // 配错了也照样显示出来（打码不了就原样截断），否则用户看不到自己写错了什么
+      return String(raw).length > 48 ? `${String(raw).slice(0, 48)}…` : String(raw);
+    }
   }
 
   function parseTokenInput(input) {
@@ -410,6 +443,53 @@ export function createAdminHandler({ config, logger, web, server }) {
       authFile,
       restartRequired: true,
       message: '已写入 data/auth.json。运行中的进程仍在使用旧号池，重启服务后生效。',
+    };
+  }
+
+  /**
+   * 保存每个账号的出口代理。
+   *
+   * 数组按下标与「已保存的 token」对齐：`proxies[0]` 是第 1 个号的出口。
+   * 空串表示直连。写进 auth.json 之前先逐个 `parseProxy` 校验 ——
+   * 坏地址必须在这里被拒，否则要等重启后由引擎 warn 才发现（那时流量已经错配）。
+   */
+  function saveAccountProxies(body) {
+    const raw = body?.proxies;
+    if (!Array.isArray(raw)) {
+      throw new ApiError(400, 'proxies 必须是数组（一行一个，空行表示直连）');
+    }
+    const tokens = loadTokens(config);
+    if (!tokens.length) throw new ApiError(400, '号池是空的，先加 token 再配代理');
+    if (raw.length > tokens.length) {
+      throw new ApiError(
+        400,
+        `代理数量（${raw.length}）多于账号数量（${tokens.length}）：多出来的行没有对应账号`,
+      );
+    }
+
+    const existing = loadProxies(config);
+    // 打码行（`***@`）= 「这一行没改」，沿用已有值；空行 = 直连。
+    // 合并逻辑放在 auth.mjs 里，便于单测（见 mergeProxyEdits）。
+    const list = mergeProxyEdits({ tokens, incoming: raw, existing }).map((value, i) => {
+      if (!value) return '';
+      try {
+        parseProxy(value);
+      } catch (err) {
+        throw new ApiError(400, `第 ${i + 1} 个账号的代理不合法：${err.message}`);
+      }
+      return value;
+    });
+
+    saveProxies(config, list);
+    const withProxy = list.filter(Boolean).length;
+    log.info(`出口代理已更新：${withProxy}/${list.length} 个账号配了代理`);
+    return {
+      ok: true,
+      count: withProxy,
+      total: list.length,
+      authFile,
+      restartRequired: true,
+      message: `已保存（${withProxy}/${list.length} 个账号配了出口）。引擎在启动时读取代理，重启服务后生效。`,
     };
   }
 

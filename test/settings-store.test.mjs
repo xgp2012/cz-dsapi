@@ -21,6 +21,18 @@ import {
  * 所以优先级顺序（网页 > 环境变量）必须有断言钉住。
  */
 
+test('带 UTF-8 BOM 的 settings.json 仍然能读（Windows 记事本会写出 BOM）', () => {
+  const dir = tmpDir();
+  const file = settingsPath(dir);
+  fs.mkdirSync(dir, { recursive: true });
+  // 裸 JSON.parse 会在这里抛，然后被当成「文件损坏」→ 所有网页设置静默失效
+  fs.writeFileSync(file, `\uFEFF${JSON.stringify({ ENGINE: 'browser' })}`, 'utf8');
+
+  const loaded = loadSettings(file);
+  assert.equal(loaded.broken, false, 'BOM 不能被当成文件损坏');
+  assert.equal(loaded.values.ENGINE, 'browser');
+});
+
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'cz-settings-'));
 }

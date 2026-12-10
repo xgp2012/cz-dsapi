@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { maskProxy, parseProxy } from './proxy.mjs';
+
 /**
  * 风控分数的半衰期：每过一个半衰期，历史事件对风险分的贡献减半。
  *
@@ -29,7 +31,7 @@ const RISK_AUTH_FAILED = 100;
  * 状态差的号自然歇一歇。这是纯排序，不做主动限流，不会挡住任何请求。
  */
 export class AccountPool {
-  constructor({ tokens, dataDir, logger, maxInflightPerAccount = 0 }) {
+  constructor({ tokens, proxies = [], dataDir, logger, maxInflightPerAccount = 0 }) {
     this.log = logger;
     this.dataDir = dataDir;
     /**
@@ -43,6 +45,15 @@ export class AccountPool {
     this.accounts = tokens.map((token, index) => ({
       index,
       token,
+      /**
+       * 这个账号的出口代理（null = 直连）。
+       *
+       * 风控按「出口 IP + 设备 + 账号」关联，几个号共用同一个出口时，
+       * 换号本身就成了最明显的特征。所以每个号可以配独立代理，
+       * 由 client.mjs 的 #request() 统一使用 —— 建会话 / 取 PoW / 补全 /
+       * 上传附件四个请求必须走同一个出口。
+       */
+      proxy: parseProxySafe(proxies[index], index, this.log),
       deviceId: loadDeviceId(dataDir, token),
       /** 预解好的 PoW：数组，每个请求取走一个（并发时才能各自拿到，只留一个会立刻被抢空） */
       powPool: [],
@@ -85,7 +96,13 @@ export class AccountPool {
       probeFailures: 0,
     }));
     this.cursor = 0;
-    if (this.accounts.length > 1) this.log.info(`账号池已加载 ${this.accounts.length} 个 token`);
+    const withProxy = this.accounts.filter((a) => a.proxy).length;
+    if (this.accounts.length > 1) {
+      this.log.info(
+        `账号池已加载 ${this.accounts.length} 个 token` +
+          (withProxy ? `（${withProxy} 个配了独立出口代理）` : ''),
+      );
+    }
   }
 
   get size() {
@@ -340,6 +357,8 @@ export class AccountPool {
       recovered: a.recovered,
       // 近期风险评估（0–100，历史事件按 2h 半衰期衰减）。选号时优先用低分号。
       risk: this.riskScore(a, now),
+      /** 出口代理（已打码，绝不输出密码）；null = 直连 */
+      proxy: maskProxy(a.proxy),
     }));
   }
 
@@ -357,6 +376,23 @@ export function maskToken(token) {
   if (!token) return '(空)';
   if (token.length <= 12) return `${token.slice(0, 3)}***`;
   return `${token.slice(0, 4)}…${token.slice(-4)}`;
+}
+
+/**
+ * 解析某个账号的代理；解析失败**不抛**，只 warn 并当作直连。
+ *
+ * 理由：代理配错（少个端口、写成 SOCKS）是运维常犯的错，但一个坏代理
+ * 不该让整个服务起不来 —— 号池里其它号还能干活，控制台上也能看到
+ * 「这个号没代理」并去改。真要严格校验，`test/proxy.test.mjs` 直接测 parseProxy。
+ */
+function parseProxySafe(raw, index, log) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  try {
+    return parseProxy(raw);
+  } catch (err) {
+    log.warn(`账号 #${index + 1} 的代理配置无效，按直连处理：${err.message}`);
+    return null;
+  }
 }
 
 function loadDeviceId(dataDir, token) {

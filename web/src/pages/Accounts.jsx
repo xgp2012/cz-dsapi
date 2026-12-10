@@ -33,13 +33,18 @@ export default function Accounts({ hasToken, onConfigured }) {
   const [restarting, setRestarting] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeResults, setProbeResults] = useState(null);
+  /** 出口代理：一行一个，与已保存 token 同序；空行 = 直连 */
+  const [proxyDraft, setProxyDraft] = useState('');
+  const [savingProxy, setSavingProxy] = useState(false);
 
   // 是否处于"首次配置"状态：服务端说没有 token，且本地也确实没存过
   const needsSetup = hasToken === false && !(data?.savedCount > 0);
 
   const load = useCallback(async () => {
     try {
-      setData(await adminApi('/accounts'));
+      const next = await adminApi('/accounts');
+      setData(next);
+      setProxyDraft((next.proxies ?? []).join('\n'));
       setError('');
     } catch (err) {
       setError(err.message);
@@ -96,6 +101,26 @@ export default function Accounts({ hasToken, onConfigured }) {
       await notify(err.message, '保存失败');
     } finally {
       setSaving(false);
+    }
+  };
+
+  /**
+   * 保存出口代理：一行一个，与「已保存的 token」同序，空行 = 直连。
+   *
+   * 代理按账号配（不是全局），所以编辑框的每一行都对应上面表格里的第 N 个 token。
+   */
+  const saveProxy = async () => {
+    setSavingProxy(true);
+    try {
+      const proxies = proxyDraft.split('\n').map((line) => line.trim());
+      const result = await adminApi('/accounts/proxies', { method: 'POST', body: { proxies } });
+      setPendingRestart(Boolean(result.restartRequired));
+      toast(result.message);
+      await load();
+    } catch (err) {
+      await notify(err.message, '保存出口代理失败');
+    } finally {
+      setSavingProxy(false);
     }
   };
 
@@ -299,6 +324,7 @@ export default function Accounts({ hasToken, onConfigured }) {
                 <tr>
                   <th>#</th>
                   <th>Token</th>
+                  <th>出口</th>
                   <th>操作</th>
                 </tr>
               </thead>
@@ -307,6 +333,7 @@ export default function Accounts({ hasToken, onConfigured }) {
                   <tr key={item.index}>
                     <td className="numeric">{item.index}</td>
                     <td className="mono">{item.token}</td>
+                    <td className="mono">{item.proxy ?? <span className="muted">直连</span>}</td>
                     <td>
                       <IconBtn
                         icon="delete_outline"
@@ -322,6 +349,37 @@ export default function Accounts({ hasToken, onConfigured }) {
         ) : (
           <Empty>号池是空的，先在上面粘贴 userToken 保存</Empty>
         )}
+      </Card>
+
+      <Card
+        title="出口代理（每个账号一行）"
+        subtitle="一行对应上面表格里的第 N 个 token · 空行表示直连 · 保存后重启生效"
+        actions={
+          <Btn variant="tonal" icon="vpn_key" loading={savingProxy} onClick={saveProxy}>
+            保存出口代理
+          </Btn>
+        }
+      >
+        <Banner tone="info" icon="dns">
+          几个号共用同一个出口 IP 时，「换号」本身就是最容易被风控串起来的特征。
+          给每个号配独立出口是唯一能真正解耦多号的措施。只支持 http / https 代理
+          （CONNECT 隧道），支持 <code>user:pass@host:port</code> 形式；写进
+          <code>data/auth.json</code> 的 <code>proxies</code> 字段。
+          页面上只回显<b>打码后</b>的地址 —— 带 <code>***</code> 的行表示保持原值不变，
+          清空该行才是取消代理。
+        </Banner>
+        <TextField
+          label="每行一个代理（第 1 行 = 第 1 个 token）"
+          placeholder={'http://user:pass@10.0.0.1:8080\nhttp://10.0.0.2:8080'}
+          rows={Math.max(3, (data?.proxies ?? []).length + 1)}
+          value={proxyDraft}
+          onChange={setProxyDraft}
+          helper={
+            (data?.saved ?? []).length
+              ? `当前 ${(data?.proxies ?? []).filter(Boolean).length}/${data.saved.length} 个账号配了代理`
+              : '号池是空的，先加 token'
+          }
+        />
       </Card>
 
       <Card

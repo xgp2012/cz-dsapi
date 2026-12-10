@@ -6,6 +6,22 @@ const TEXT_PART_TYPES = new Set(['text', 'input_text']);
 const IMAGE_PART_TYPES = new Set(['image_url', 'input_image', 'image']);
 
 /**
+ * 读一个 JSON 文件，容忍 UTF-8 BOM。
+ *
+ * 为什么需要：Windows 上的记事本 / PowerShell 5 的 `Set-Content -Encoding utf8`
+ * 都会写出 **BOM**，而 `JSON.parse('\uFEFF{...}')` 直接抛。原来的代码把异常
+ * 一律当成「文件不存在或损坏」静默吞掉 —— 于是 `data/auth.json` 带 BOM 时，
+ * 服务会安静地跑成「未配置 token」，日志里只有一句「还没有配置登录态」，
+ * 用户手里明明有文件。这类静默失败比报错难查得多。
+ *
+ * 顺带容忍首尾空白（手改文件时常见）。
+ */
+export function readJsonFile(file) {
+  const raw = fs.readFileSync(file, 'utf8');
+  return JSON.parse(raw.replace(/^\uFEFF/, '').trim());
+}
+
+/**
  * 从 OpenAI content（string 或 parts 数组）里取文本。
  * 网页版输入框只能塞纯文本，图片/音频直接报错，避免静默丢内容。
  */

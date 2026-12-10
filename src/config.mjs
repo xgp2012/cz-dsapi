@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-import { parseEnvText, resolveExecutable } from './util.mjs';
+import { parseEnvText, readJsonFile, resolveExecutable } from './util.mjs';
 import { loadSettings, overlaySettings, settingsPath } from './settings-store.mjs';
 
 /**
@@ -67,7 +67,7 @@ const expandHome = (p) => (p && p.startsWith('~') ? path.join(os.homedir(), p.sl
  * ------------------------------------------------------------------ */
 function readTokenFile(file) {
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const parsed = readJsonFile(file);
     const list = [];
     if (Array.isArray(parsed?.tokens)) list.push(...parsed.tokens);
     if (typeof parsed?.token === 'string') list.push(parsed.token);
@@ -92,6 +92,45 @@ function resolveTokens(env, authFile) {
   }
   const list = fromEnv.length ? fromEnv : readTokenFile(authFile);
   return [...new Set(list)];
+}
+
+/** 读 data/auth.json 里的 proxies 数组（与 tokens 按下标对齐） */
+function readProxyFile(authFile) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+    if (Array.isArray(parsed.proxies)) {
+      return parsed.proxies.map((p) => (typeof p === 'string' ? p.trim() : ''));
+    }
+  } catch {
+    /* 文件不存在 / 损坏都当没有 */
+  }
+  return [];
+}
+
+/**
+ * 解析每个账号的出口代理。
+ *
+ * 三层，从强到弱：
+ *   1. `data/auth.json` 的 `proxies[i]` —— 控制台或手改，最贴近「我设的」；
+ *   2. `DEEPSEEK_PROXIES` —— 与 token 同序的列表（compose / systemd 注入）；
+ *   3. `DEEPSEEK_PROXY` —— 单个代理，所有号共用（单号场景最省事）。
+ *
+ * 注意 3 只适合单号：多号共用同一出口等于没做隔离，文档里写清了。
+ * 返回长度与 tokens 一致，缺省为 null。
+ */
+function resolveProxies(env, authFile, count) {
+  const fromFile = readProxyFile(authFile);
+  const fromEnv = String(env.DEEPSEEK_PROXIES || '')
+    .split(/[\s,;]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const single = str(env.DEEPSEEK_PROXY, '').trim();
+
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    out.push(fromFile[i] || fromEnv[i] || single || null);
+  }
+  return out;
 }
 
 /**
@@ -169,6 +208,16 @@ export function loadConfig(rawEnv = process.env) {
       baseUrl,
       token,
       tokens,
+      /**
+       * 每个 token 的出口代理（与 tokens 按下标对齐，null = 直连）。
+       *
+       * 优先级：data/auth.json 的 proxies（控制台/手改）> DEEPSEEK_PROXIES（环境变量）
+       * > DEEPSEEK_PROXY（单个，所有号共用）> 直连。
+       *
+       * 为什么要按号区分：风控按「出口 IP + 设备 + 账号」关联，几个号共用一个
+       * 出口时，换号本身就成了最明显的特征（见 docs/DEVELOPMENT.md §16.11）。
+       */
+      proxies: resolveProxies(env, authFile, tokens.length),
       // always: 打开网页上的「深度思考」（默认）；auto: 按模型名；never: 关闭
       thinking: str(env.DEEPSEEK_THINKING, 'always'),
       search: bool(env.DEEPSEEK_SEARCH, false),

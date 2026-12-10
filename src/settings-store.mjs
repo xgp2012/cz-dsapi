@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { readJsonFile } from './util.mjs';
+
 /**
  * 用户设置在磁盘上的持久化。
  *
@@ -38,8 +40,10 @@ export function settingsPath(dataDir) {
  */
 export function loadSettings(file) {
   try {
-    const raw = fs.readFileSync(file, 'utf8');
-    const parsed = JSON.parse(raw);
+    // 用 readJsonFile 而不是裸 JSON.parse：Windows 记事本 / PowerShell 5 写出的
+    // UTF-8 带 BOM，裸 parse 会抛，然后被下面的 catch 当成「文件损坏」——
+    // 表现是「网页设置全部失效、静默回落到默认值」，极难排查。
+    const parsed = readJsonFile(file);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { values: {}, broken: true };
     // 只保留标量值，防止有人手改出嵌套结构把后面搞崩
     const values = {};
