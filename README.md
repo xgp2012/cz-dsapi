@@ -95,6 +95,12 @@ npm run down      # 停止
 > 状态、号池 token、登录态校验、测试请求、日志、配置、重启都能在页面里点。
 > 如果配置了 `API_KEY`，打开 `/admin` 会弹框要求输入同一个 key（存在浏览器 localStorage，右上角钥匙图标可修改 / 清除）。
 > 开发前端时用 `npm run admin:dev`（Vite 会热更新并把 /admin/api、/v1 代理到 8787）。
+>
+> 前端做了体积优化：首屏只下载「概览」页 + 按需加载的 mdui 组件，图标用子集字体，
+> 静态资源走 gzip。实测首次打开传输 **120.7 KB**（未优化是 480 KB）；
+> 首次配置阶段会落在「账号」页、多下载一个表单 chunk，约 139 KB。
+> 改了 `web/` 之后跑 `npm run check:frontend && npm run admin:build`，
+> 细节见 [docs/DEVELOPMENT.md §12.2](docs/DEVELOPMENT.md)。
 
 ### 2.5 用 Docker 跑（推荐给服务器）
 
@@ -566,7 +572,7 @@ npm run auth -- --list      # 查看号池（token 打码）
 | `POST /admin/api/accounts` | 保存 token（`{tokens, mode: append\|replace}`） |
 | `POST /admin/api/accounts/verify` | 逐条校验登录态（会真的发一条最短消息） |
 | `POST /admin/api/accounts/remove` | 删除已保存 token（`{index}`，1 起） |
-| `GET /admin/api/config` · `PUT /admin/api/config` | 读 / 写 `data/settings.json`（51 项，重启后生效） |
+| `GET /admin/api/config` · `PUT /admin/api/config` | 读 / 写 `data/settings.json`（52 项，重启后生效） |
 | `GET /admin/api/logs?lines=300` | 读 `data/server.log` 尾部 |
 | `POST /admin/api/restart` | 重启服务（源码 / 打包 / 容器三种形态各有对应路径） |
 
@@ -615,7 +621,7 @@ npm run auth -- --list      # 查看号池（token 打码）
 | `ACCOUNT_PROBE_INTERVAL_MS` | `600000` | 后台探活间隔：复检一个停用/冷却中的账号，通过就自动恢复；`0` 关闭（最小 60000） |
 | `IDLE_SHUTDOWN_MS` | `900000` | 浏览器引擎空闲回收 |
 
-上面这些（以及引擎、并发、超时、浏览器参数等共 **51 项**）大多可以在网页控制台的「设置」页直接改，
+上面这些（以及引擎、并发、超时、浏览器参数等共 **52 项**）大多可以在网页控制台的「设置」页直接改，
 保存在数据目录的 `settings.json`，重启后生效，不需要编辑器也不需要终端。
 优先级是 **网页设置 > 环境变量 > `.env` > 默认值**，所以网页上改过的项会压过环境变量。
 完整列表见 [.env.example](.env.example)。

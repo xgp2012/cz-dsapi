@@ -21,13 +21,16 @@
 10. [输出治理：清洗、补尾、去伪造](#10-输出治理清洗补尾去伪造)
 11. [错误模型与重试语义](#11-错误模型与重试语义)
 12. [管理后台](#12-管理后台)
+    - [12.2.1 体积与加载](#1221-体积与加载改动前先读这一节) · [12.2.2 按需引入的静态守卫](#1222-按需引入的静态守卫) · [12.2.3 端到端验证](#1223-端到端验证)
 13. [配置系统](#13-配置系统)
 14. [测试体系与本地验证](#14-测试体系与本地验证)
     - [14.7 打包成 Windows 单 exe](#147-打包成-windows-单-exescriptsbuild-exemjs) · [14.8 Docker 镜像](#148-docker-镜像dockerfile) · [14.9 CI 构建镜像](#149-cigithub-actions-构建镜像githubworkflowsdockeryml)
 15. [已知问题与技术债](#15-已知问题与技术债)
+    - [15.1 与上游仓库的关系](#151-与上游仓库的关系xingling66666fuckds已归档)
 16. [常见开发任务：改哪里](#16-常见开发任务改哪里)
-    - [16.9 首字延迟（TTFT）](#169-首字延迟ttft哪段能动哪段别动) · [16.11 防封：分布、退避与风险评估](#1611-防封分布退避与风险评估)
+    - [16.9 首字延迟（TTFT）](#169-首字延迟ttft哪段能动哪段别动) · [16.11 防封：分布、退避与风险评估](#1611-防封分布退避与风险评估) · [16.12 改控制台前端](#1612-改控制台前端)
 17. [调试手册](#17-调试手册)
+    - [17.5 症状 → 先查哪里](#175-症状--先查哪里)
 18. [附录 A：内部数据结构速查](#附录-a内部数据结构速查)
 19. [附录 B：关键常量表](#附录-b关键常量表)
 
@@ -57,6 +60,9 @@
 | I6 | **SSE 只追加、不撤回**：收尾必须能算出"还缺的尾巴" | 客户端停在截断处 | `openai/tool-text.mjs#reconcileStreamedText` |
 | I7 | **拿不到可信结果时显式报错**，不返回可能截断的文本 | 静默截断，比失败更难排查 | `browser/driver.mjs` 的 `stream_incomplete` 分支 |
 | I8 | **错误按请求的协议格式化**（`/v1/messages*` → Anthropic 错误体） | 客户端解析不了错误、卡死重试 | `server.mjs` 的 `protocol` 变量 |
+| I9 | **附件/图片是账号私有的**：上传用哪个号，发请求就必须回到哪个号 | `ref_file_ids` 被上游静默忽略，模型读不到内容 —— 只看到「已作为附件上传」的说明，表现为莫名回一句「我遇到了问题」或干脆不干活 | `direct/client.mjs` 的 `fileOwners` + `chat()` 钉号（见 §6.2） |
+| I10 | **工具声明必须始终出现在正文里**：拆分时不丢、永不挪进附件 | 模型看不到 schema，只能凭猜拼参数（缺必填字段 / 把工具声明当参数），几轮后停摆 | `prompt/overflow.mjs` 的 `inlineHeadText`（见 §8.3） |
+| I11 | **不要只按 HTTP 状态码判上游错误**：登录态失效是 HTTP 200 + `INVALID_TOKEN` | 全失效被误报成 429 让客户端白等；单 token 失效则完全不标记，每次白付一次 session + PoW | `direct/client.mjs#isAuthInvalidMessage`（见 §7.1） |
 
 ---
 
@@ -116,6 +122,25 @@ Dockerfile              三阶段镜像：web 构建 → Go 求解器 → 精简
   docker.yml            唯一工作流：push 即构建并推 ghcr.io（见 §14.9）
 scripts/build-exe.mjs   打 Windows 单 exe（见 §14.7）
 scripts/package.mjs     打源码 zip（不含 node_modules / data / .env）
+```
+
+**控制台前端（`web/`，见 §12.2）**：
+
+```
+src/admin/static-compress.mjs   静态资源的 gzip + 内存缓存 + 缓存头策略（见 §12.2.1）
+web/src/mdui-setup.js           首屏 mdui 组件的注册清单
+web/src/ui-form.jsx             表单控件（TextField/Select/Toggle）+ 它们依赖的 mdui 组件注册
+web/src/KeyDialog.jsx           「需要 API Key」弹窗（懒加载，含表单控件）
+web/src/assets/icons-subset.ttf 图标子集字体（由 npm run icons:build 生成）
+scripts/lib/frontend-scan.mjs   组件/图标名的统一扫描逻辑（检查与字体生成共用）
+scripts/build-icons.mjs         按源码里的图标名重新生成子集字体
+scripts/verify-icons.mjs        逐图标渲染验证（canvas 量墨迹，确认连字生效）
+scripts/check-frontend.mjs      静态守卫：组件注册 / 图标齐全（见 §12.2.2）
+scripts/test-check-frontend.mjs 守卫自己的变异测试
+scripts/verify-admin.mjs        真实浏览器逐页验证（含 shadow DOM 图标，见 §12.2.3）
+scripts/verify-key-dialog.mjs   单独验证「需要 API Key」弹窗（自带服务，覆盖锁死入口）
+scripts/measure-admin-load.mjs  用 Resource Timing 测真实首屏传输量
+scripts/measure-timeline.mjs    量 FCP / 骨架屏消失 / 长任务（噪声大，仅参考）
 ```
 
 > `.dockerignore` 里的 `dist/` 和 `bin/` 不是可选的：前者是 300MB 的 Windows 产物，
@@ -503,6 +528,24 @@ sequenceDiagram
 - 按 **buffer 的 sha256** 缓存 file id，TTL 30 分钟，上限 512 条；
 - multipart 请求**必须移除 `content-type`**（否则 boundary 丢失）→ `buildUploadHeaders`。
 
+> **附件是账号私有的**（上游 `fix/e29c3ff`）。用 A 账号上传、再用 B 账号发请求，
+> `ref_file_ids` 会被**静默忽略** —— 模型只看到「已作为附件上传」的说明却读不到内容，
+> 表现为莫名其妙回一句「我遇到了问题」或者干脆不干活。多号场景下这是系统性的：
+> 上传选号和发请求选号本来是两条独立路径，池里不止一个号就必然错配。
+>
+> 三条配套规则：
+>
+> 1. `fileOwners`（`file id → 上传它的账号 index`）。`chat()` 收到 `ref_file_ids` 时
+>    按它把账号**钉回上传方**；但那个号正在冷却时**不要强行钉住**，回退到轮询
+>    （宁可偶尔丢附件，也不要干等一个坏号）。混了多个账号的文件无法钉死，交给轮询。
+> 2. **上传选号按内容 hash 稳定映射**，不用轮询。否则同一份内容每次换号上传，
+>    既浪费请求，`file id → 账号` 的归属也一直变，缓存永远命中不了。
+> 3. **缓存 key 是 `${account.index}:${hash}`**。同一个文件在不同账号下是两个
+>    互不相通的 file id，只按 hash 做 key 会把 A 的 id 拿去 B 用。
+>
+> 回归用例 `test/attachment-affinity.test.mjs` 用 2 个号 + 假上游验证
+> 「上传方和发请求方必须是同一个号」。
+
 ### 6.3 browser 引擎
 
 `DeepSeekWeb`（`src/browser/driver.mjs`）用 Playwright 驱动真实网页，复杂度几乎全部来自"DOM 不可信"。
@@ -785,7 +828,38 @@ unknown → TimeoutError / 上游 5xx / ECONNREFUSED / 其它
 
 必须带的请求头：`authorization: Bearer <userToken>`、`x-ds-pow-response`、`x-client-*`、`x-device-id`（见 `fingerprint.mjs`）。
 
-错误体：`{code, msg}` 或 `{data:{biz_code, biz_msg}}`。`code === 40301` 或 msg 含 `POW` → PoW 被拒。
+**错误体**：`{code, msg}` 或 `{data:{biz_code, biz_msg}}`。`code === 40301` 或 msg 含 `POW` → PoW 被拒。
+
+**登录态失效不走 HTTP 401**（最容易踩的一条）：
+
+```
+HTTP 200
+{"code":40003,"msg":"INVALID_TOKEN","data":null}
+```
+
+只按 `res.status` 判定会把它当成普通上游错误，产生两种错误语义：
+
+| 场景 | 旧行为 | 后果 |
+|---|---|---|
+| 多个 token 全失效 | 报 429「所有账号都在限流冷却中」 | 客户端按 `Retry-After` 一直等，但 token 早废了，等多久都没用 |
+| 单个 token 失效 | 完全不标记（`cooldownMs=0`、`errorCount=0`、`lastError=null`，连 WARN 都没有） | 每次请求都真打一次上游，白付一次 session + PoW，`/healthz` 上什么也看不出来 |
+
+所以 `isAuthInvalidMessage()`（`src/direct/client.mjs`）在四处统一判定，
+`#run` / `#createSession` / `#uploadFile` / `#fetchChallenge` 任一命中就抛 `AuthExpiredError`：
+
+```js
+const AUTH_INVALID_MESSAGES = new Set([
+  'INVALID_TOKEN', 'TOKEN_EXPIRED', 'TOKEN_INVALID', 'USER_NOT_FOUND', 'NOT_LOGGED_IN',
+]);
+```
+
+> **只认 msg 精确等于这几个值，不做宽松正则。**
+> 「Authorization Failed (invalid token)」这类文案分不清是真失效还是风控临时拦截，
+> 而 `authFailed` 一旦置位**不会自愈**（必须换 token），误判会把好号白锁 24 小时。
+> 宁可多探几轮，也不要猜。
+>
+> 配套的对外语义在号池侧：`allAuthUnavailable()`（看 `authFailed || lastFailureKind === 'auth'`）
+> 决定「全部冷却」时该报登录态错误还是 429。详见 §6.2、§6.6。
 
 ### 7.2 补全流的 patch 协议
 
@@ -954,10 +1028,26 @@ header = base64(JSON({algorithm, challenge, salt, answer, signature, target_path
 1. 按 `\n## (System|Tool_functions|User|Assistant|Tool_calls|Tool_call_result):` 切块；
 2. 以"第一个对话段之前的最后一个 `## System:`"为界，划出 `header / headBlocks / protocol / dialogs`；
 3. `budget = maxChars - reserve(1024) - inlineHead - noteLength`；
-4. 正文空间不足 `minDialogChars(1500)` 时，把 `headBlocks`（客户端 system、工具声明）**从前往后**挪进附件；
+4. 正文空间不足 `minDialogChars(1500)` 时，把 `headBlocks` 里的**客户端 system** 从前往后挪进附件；
+   **`Tool_functions` 永不挪走**（见下）；
 5. 从后往前贪心保留整段 `dialogs`；
 6. 最后一段自己就超 → 保留尾部、前面进附件（在换行处切，避免切碎行）；
 7. 附件内容 hash → 文件名 `context-xxxxxxxx.txt`（**先按占位符算预算，最后替换**，保证长度不变）。
+
+> **两个必须守住的点**（都踩过，来自上游 `fix/0412ec6`）：
+>
+> 1. **没被挪走的 `headBlocks` 一定要拼回正文**。
+>    历史 bug：`budgetNow()` 把 `headBlocks` 当"留在正文"扣了预算，但组装 `inline` 时
+>    只拼了 `header + protocol`，于是那些块**既不在正文也不在附件**，直接蒸发。
+>    工具声明就此消失，模型只能凭猜拼参数（缺必填字段 / 把工具声明当参数），
+>    折腾几轮后干脆只回一句正文停摆。
+> 2. **工具声明永远不挪进附件**。上百个工具的完整 JSON 声明可达 ~100KB，
+>    一旦进了附件，模型在正文里看不到 schema，行为与上一条相同。
+>    放不下就让它落到 `PromptTooLongError`，并在报错里提示压缩工具声明。
+>
+> 回归用例在 `test/overflow.test.mjs`（「放得下的工具声明必须留在正文里」
+> 和「工具声明过大时**不**移进附件，而是明确报错」）。写这类用例时注意：
+> **对话必须真的超过预算**，否则 `planOverflow` 会原样返回，用例什么都没测却照样绿。
 
 附件超过 `MAX_ATTACHMENT_CHARS` 或连协议提示词都放不下 → `PromptTooLongError`（413）。
 
@@ -1197,7 +1287,7 @@ ApiError(status, message, {type, code, param})
 | POST | `/admin/api/accounts/verify` | 逐条校验**刚粘贴的 token**（**会真的发一条最短消息**）；同一时间只允许一批 |
 | POST | `/admin/api/accounts/probe` | 立即复检**运行中的号池**（不消耗消息额度，见 §6.6）；`probeRunning` 串行；返回 `{ok, probed, ms, results}` |
 | POST | `/admin/api/accounts/remove` | `{index}`（1 起）；不允许删到空 |
-| GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 51 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`（见 §14.8） |
+| GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 52 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`（见 §14.8） |
 | GET | `/admin/api/logs?lines=` | 读 `data/server.log` 尾部（最多 512KB，clamp 50–5000） |
 | POST | `/admin/api/restart` | 分两种形态：源码 → `spawn(node, server-ctl restart)`；打包 exe → 自行重启（见下） |
 
@@ -1209,6 +1299,126 @@ ApiError(status, message, {type, code, param})
 - `Playground` 直接消费 `/v1/chat/completions` 的 SSE，是验证流式输出最快的手段。
 
 > 前端改动**必须** `npm run admin:build`，因为服务端只托管 `web/dist`。
+
+#### 12.2.1 体积与加载（改动前先读这一节）
+
+控制台的体积几乎全部来自依赖（**自己的代码只有 14 KB**，React 218 KB、mdui 197 KB），
+下面这些数字都是被刻意压过的，随手改回去会让首屏传输量翻三倍。
+实测（`npm run admin:measure`，真实浏览器网络字节）：
+
+| 指标 | 原始 | 现在 |
+|---|---|---|
+| 首屏传输（已配置 token，落在「概览」） | 480.1 KB | **120.7 KB** |
+| 首屏传输（首次运行，跳「账号」页） | 480.1 KB | **139.4 KB** |
+| 主 chunk（JS） | 592.2 KB | 353.9 KB（gzip 107.3 KB） |
+| 图标字体 | 348.5 KB | 5.7 KB（gzip 3.3 KB） |
+
+> **首屏传输要分两种场景看**，别只记一个数：
+> 已配置 token 时落在「概览」，不需要任何表单控件 → 120.7 KB；
+> 首次运行（没有 token）会被引导到「账号」页，那个页面要输入 token，
+> 于是必须下载表单 chunk → 139.4 KB。
+> 也就是说这套拆分让**日常使用**省 15 KB，代价是**首次配置**那次多 1.4 KB
+> （多一个请求的头开销）。首次配置只发生一次，所以这个交换是划算的。
+
+五条约束：
+
+1. **mdui 必须按需引入**，不许写回 `import 'mdui'`。后者会把 34 个组件全注册，
+   主 chunk 从 431 KB 涨回 592 KB。`npm run check:frontend` 守这条（见 12.2.2）。
+2. **注册点分两处**，按"首屏要不要"划：
+   - 首屏（外壳 + 概览页）要用的 → `web/src/mdui-setup.js`；
+   - 只有懒加载页面才用的 → 那个页面/组件自己的文件顶部，
+     例如表单控件在 `web/src/ui-form.jsx` 顶部注册。
+
+   漏注册**不报错**，只是渲染成未知元素、完全不渲染（静默失效）。
+3. **表单控件必须留在 `ui-form.jsx` 里，不要搬回 `ui.jsx`**。
+   mdui 的 `select` 内部直接 `import '../text-field.js'`，所以
+   text-field / select / menu-item / switch 实际是一个整体：
+   一起移除省 75 KB，只移除其中一两个几乎不省（会被另一个拉回来）。
+   把它们放进 `ui.jsx` 会因为 `ui.jsx` 被所有页面 import 而进主 chunk。
+4. **图标字体是子集，不是完整字体**。`web/src/assets/icons-subset.ttf` 由
+   `npm run icons:build` 从源码扫到的图标名生成（31 个图标 → 5.7 KB）。
+   新用任何图标后**必须重跑**，否则页面上那个位置显示成 `content_copy` 这样的原始文字。
+   图标名清单**自动派生、不要手写**，`scripts/lib/frontend-scan.mjs` 是唯一来源。
+5. **六个页面是 `lazy()` 懒加载**，首屏只下载「概览」。改回静态 import 会让首屏
+   多传约 37 KB 且全部页面都要解析。
+6. **静态资源由服务端 gzip 传输**（`src/admin/static-compress.mjs`）。
+   只用 gzip 不用 brotli：实测 br-11 能再省 18 KB 但单次压缩要 1.5 秒，
+   br-5 只比 gzip 好 6%（见该文件注释里的基准数据）。
+   带内容 hash 的产物发 `immutable`（一年），`index.html` 必须 `no-cache`
+   —— 否则发版后用户拿着旧 html 找已删除的 chunk，页面白屏。
+
+#### 12.2.2 按需引入的静态守卫
+
+`npm run check:frontend`（`scripts/check-frontend.mjs`）交叉核对三件事，
+**退出码非 0 可直接进 CI**：
+
+| 检查 | 漏了会怎样 |
+|---|---|
+| JSX 用到的 `<mdui-*>` 在**任意源文件**里注册过 | 静默渲染成未知元素，界面错乱且控制台无报错 |
+| 代码引用的图标名都在子集字体里 | 图标位置显示成原始文字 |
+| 注册了但没人用的组件 / 字体里的多余图标 | 只是浪费体积，以 `提示：` 输出，不算失败 |
+
+它有三个容易写错、已踩过的点，改动时注意：
+
+- **必须剥离模板字符串和注释**：`Docs` 页有大段示例代码（里面有 `exec_shell`、
+  `command`、`<mdui-xxx>`），那是展示文本不是用法，不剥离会天天误报。
+- **图标名要扫两类来源**：`icon=` / `endIcon=` / `name=` 属性**和**所有 snake_case 字面量。
+  只扫前者会漏掉 `App.jsx` 的 `THEME_ICON = { auto: 'brightness_auto', ... }`
+  —— 图标名是对象字面量的值。漏掉的后果很隐蔽：`brightness_auto` 只在
+  「主题 = 跟随系统」时显示，切一次主题就再也看不到它（真实踩过）。
+- **注册点要扫全部文件，不能只认 `mdui-setup.js`**：表单组件的注册在
+  `ui-form.jsx` 里。只认单个文件会把这些组件误判成"没注册"，
+  于是守卫天天报假警，最后没人看 —— 比没有守卫更糟。
+
+守卫本身也有测试：`npm run check:frontend:selftest` 用变异测试确认它**真的会失败**
+（故意漏注册组件、故意用不存在的图标名、故意删掉 `ui-form.jsx` 里的注册），
+避免"永远通过"的假守卫。
+
+> 改提示文案时注意：变异测试用正则匹配输出（如 `/没注册.*top-app-bar/`）。
+> 把「没注册」改成别的说法会让测试误报成 BAD —— 那是测试契约失配，不是守卫坏了。
+> 真实踩过一次。
+
+#### 12.2.3 端到端验证
+
+`npm run admin:verify`（`scripts/verify-admin.mjs`）用真实 Chromium 打开 `/admin/`，
+逐页检查并按像素判断图标是否渲染成图标。三个关键实现细节：
+
+- **必须递归进 shadow DOM**：mdui 的按钮/列表图标渲染在组件内部，
+  `document.querySelectorAll('mdui-icon')` 只能看到 10 个，漏掉侧边栏全部导航图标。
+  递归后能看到 18 个。
+- **不能用宽度判断连字是否生效**：`mdui-icon` 自身是 `width:1em` 的容器，
+  宽度恒定，测不出内容。要在 canvas 上量墨迹包围盒——图标近似方形，
+  连字失败是一长排字母。
+- **每页都要用 `customElements.get()` 核对组件真的注册过**。
+  这是「有内容就算通过」的检查抓不到的一类故障：组件没注册时，
+  浏览器把它当未知元素，**不报错、不抛异常、页面照样有文字**，
+  只是那个控件变成一条空白内联标签。表单控件拆成懒加载后，
+  这个失败模式变得现实，所以必须有确定性判定。
+
+`npm run admin:measure` 用 Resource Timing 报真实传输量。
+**注意不能用 Playwright 的 `response.body()`**：它返回已解压内容，
+会把 104 KB 的 gzip 传输记成 346 KB，结论完全反过来。
+
+`npm run admin:timeline` 量 FCP / 骨架屏消失 / 长任务。
+**只做参考，不要拿单次结果下结论**：同一份代码连跑三次，
+长任务累计阻塞在 800–1100 ms 之间波动（取决于机器负载）。
+判断有没有变快请看确定性的指标（chunk 体积、是否加载某个 chunk），
+或者多次取中位数。
+
+`npm run admin:verify:key` 单独验证「需要 API Key」弹窗。它值得一个独立脚本，
+因为这是**唯一能锁死控制台入口**的地方：弹窗坏了，用户既进不去页面、
+也没法配置 key。而常规 `admin:verify` 跑在无鉴权服务上，永远碰不到它。
+三个实现要点：
+
+- **401 的 console.error 是预期的**（弹窗就是被 401 触发的），
+  必须过滤掉，否则脚本永远红。
+- **选择器要限定在 `.dialog-card` 内**：没配 token 时背后渲染的是「账号」页，
+  它也有一个 `mdui-text-field`。全页 `querySelector` 会选中背后那个，
+  点击点落到 backdrop 上，报 `backdrop intercepts pointer events` ——
+  很容易误判成弹窗坏了（真实踩过）。
+- 输入要用**真实键盘**（点住输入框再 `keyboard.type`）。
+  合成 `input` 事件不会进 React 状态，保存时拿到空串，
+  `setApiKey('')` 直接 `removeItem`，最后看起来像"保存按钮没反应"。
 
 ---
 
@@ -1249,6 +1459,9 @@ ApiError(status, message, {type, code, param})
 | 协议编排 | `server.test.mjs`、`anthropic.test.mjs` | 用 `fakeWeb()` 注入假引擎，**不联网** |
 | 浏览器驱动 | `driver.test.mjs`、`serializer.test.mjs`、`stream-capture.test.mjs` | Playwright + `test/helpers/fake-deepseek.mjs` |
 | 直连故障切换 | `direct-failover.test.mjs` | 假 DeepSeek + **真实 `bin/ds-pow`** |
+| 直连错误分类 | `auth-classify.test.mjs`（`isAuthInvalidMessage` 精确匹配 + `allAuthUnavailable` 对外语义） | 无网络；`AccountPool` 用临时 `dataDir`，不碰真实 `data/`（见 §7.1） |
+| 附件账号归属 | `attachment-affinity.test.mjs`（上传方与发请求方必须同一个号） | 2 个假 token + 假上游 + **真实 `bin/ds-pow`**（见 §6.2） |
+| 静态资源压缩 | `static-compress.test.mjs`（Accept-Encoding 解析、q=0、缓存头、Content-Length、HEAD、目录穿越） | 无网络；**自建临时 `web/dist`**，不依赖构建产物（见 §12.2.1） |
 | 直连 PoW 池 | `pow-cache.test.mjs` | 纯函数部分无依赖；「池行为」两条起**本地假上游 + 真实 `bin/ds-pow`**（黑盒验证过期件丢弃与预解复用） |
 | 账号探活 | `account-probe.test.mjs` | **无网络**：只测 `AccountPool` 的候选/恢复语义与 `classifyProbeFailure` 分级，不真的探上游（见 §6.6） |
 | 设置持久化 | `settings-store.test.mjs`（读/写/损坏容错/原子性/优先级叠加）、`admin-settings.test.mjs`（schema 与 mapping 的一致性守卫） | 无网络；用临时目录，不碰真实 `data/`（见 §14.8） |
@@ -1267,6 +1480,18 @@ ApiError(status, message, {type, code, param})
 **假引擎**（`server.test.mjs` 顶部 `fakeWeb()`）是理解引擎契约的最好材料：它只实现了 `chat / uploadAttachments / status`，就够了。
 
 **假网页**（`test/helpers/fake-deepseek.mjs`）是一个"照着真实 DOM 写"的迷你页面，并通过 prompt 里的标记开关各种灾难场景：`USE_TOOL_DROP_DOM`、`CAPTURE_ONLY`、`DOM_ROLLBACK`、`DIVERGE_TRUNCATE`、`DOUBLE_COMPLETION`、`CAPTURE_FAIL_TRUNCATED`、`FABRICATE_LOOP` 等。**新增浏览器侧 bugfix，优先在这里加场景 + 用例**。
+
+**测试必须自包含**（干净 clone 上 `npm install && npm run pow:build` 之后就能全绿）：
+
+| 不许依赖 | 正确做法 | 踩过的后果 |
+|---|---|---|
+| `web/dist`（在 `.gitignore` 里） | 用 `fs.mkdtempSync` 造一个临时 `rootDir` + 假 `web/dist` | 压缩测试原本直接读 `web/dist/assets`，干净仓库里 `ENOENT` 而不是 skip |
+| 真实 `data/` | 传临时 `dataDir` 给 `AccountPool` / `SettingsStore` | 会污染真实号池与 `settings.json` |
+| 真实网络 | 起本地假上游（`http.createServer`） | CI 上必红 |
+| `bin/ds-pow` | 用 `t.skip('先 npm run pow:build')` 跳过 | 干净环境全红，看起来像代码坏了 |
+
+> 需要构建产物才能验的东西，放进**脚本**（`scripts/verify-*.mjs`）而不是 `npm test`；
+> 脚本里也要先检查产物是否存在再报错，别直接抛 `ENOENT`。
 
 ### 14.2 运行
 
@@ -1292,6 +1517,23 @@ docker build -t cz-dsapi .                 # Docker（需要本地有 docker）
 gh run list --repo <owner>/<repo>        # 看 CI 结果
 ```
 
+**前端相关的验证命令**（改 `web/` 时用，见 §12.2）：
+
+```bash
+npm run check:frontend              # 静态守卫：组件是否都注册、图标是否都在子集字体里
+npm run check:frontend:selftest     # 守卫自己的变异测试（确认它真会失败）
+npm run icons:build                 # 按源码里的图标名重新生成子集字体
+npm run icons:verify                # 逐图标渲染验证（真实 Chromium + canvas）
+npm run admin:measure               # 真实浏览器测首屏传输量（Resource Timing）
+npm run admin:timeline              # 量 FCP / 骨架屏 / 长任务（噪声大，仅参考）
+npm run admin:verify                # 真实浏览器逐页检查渲染 + 图标（含 shadow DOM）
+npm run admin:verify:key            # 单独验证「需要 API Key」弹窗（自带服务，不需要先起）
+```
+
+> `admin:measure`、`admin:timeline` 与 `admin:verify` 需要服务已在跑（`npm run up`）；
+> `admin:verify:key` 和 `icons:verify` 自己起服务/自带浏览器，不依赖外部状态。
+> 只跑某个 node 测试文件：`node --test test/static-compress.test.mjs`。
+
 `npm run exe` 的自检是**构建流程的一部分**，不是可选的：它会真的把打出来的 exe 拉起来
 监听一个随机端口、等它打印启动横幅；带 Chromium 时还会启动浏览器读一次页面文本。
 任何一步失败就 `die()`，不会产出坏包。
@@ -1304,7 +1546,7 @@ gh run list --repo <owner>/<repo>        # 看 CI 结果
 |---|---|---|
 | `go test ./...` | 通过 | PoW 哈希/求解全部通过 |
 | `npm run pow:build` | 生成 `bin/ds-pow`（Windows：`bin/ds-pow.exe`） | 与测试向量一致 |
-| `npm test` | **323 tests / 323 pass / 0 fail / 0 skipped**（轻量组）+ 浏览器组单独 **19 / 19 pass** | 合计 342。浏览器组需要本机有 Playwright 的 Chromium，缺失时自动 skip；两组由 `scripts/test.mjs` 分批跑（见 §14.1） |
+| `npm test` | **353 tests / 353 pass / 0 fail / 0 skipped**（轻量组）+ 浏览器组单独 **19 / 19 pass** | 合计 372。浏览器组需要本机有 Playwright 的 Chromium，缺失时自动 skip；两组由 `scripts/test.mjs` 分批跑（见 §14.1） |
 
 > 数字会随改动增长，别把它当基线卡死。真正的判据是 **0 fail / 0 skipped**；
 > 如果 `npm test` 报的数字明显少于上表，先确认是不是浏览器组被 skip 了。
@@ -1392,7 +1634,7 @@ src/                   0.4MB   程序本体（ESM，运行时动态 import）
 node_modules/         10.6MB   playwright + playwright-core
 bin/ds-pow.exe         4.0MB   Go PoW 求解器
 ms-playwright/       192.2MB   chromium_headless_shell
-web/dist/              0.9MB   控制台前端
+web/dist/              0.5MB   控制台前端（gzip 后首屏传输约 140KB，见 §12.2.1）
 启动.bat / .env.example / data/
 ```
 
@@ -1603,7 +1845,7 @@ runtime  node:22-bookworm-slim   apt 运行时库 + 生产依赖 + chromium-head
 
 > 配置目录不可写时仍用 **409** 而不是 500：这是环境限制，不是服务端故障。
 
-配置页现在覆盖 **51 项**，分 8 组渲染（基础 / 运行与并发 / 长上下文 / 号池与限流 /
+配置页现在覆盖 **52 项**，分 8 组渲染（基础 / 运行与并发 / 长上下文 / 号池与限流 /
 服务与鉴权 / 直连特征 / 浏览器引擎 / 其它）。刻意**不放进网页**的只有三类：
 
 | 排除项 | 原因 |
@@ -1613,8 +1855,10 @@ runtime  node:22-bookworm-slim   apt 运行时库 + 生产依赖 + chromium-head
 | `PORT` / `HOST` 虽在页面里，但标注了「改完重启才生效」 | 监听地址无法热切 |
 
 > `ENV_SCHEMA` 与 `currentEffective` 必须**一一对应**：漏一个，那项在页面上就显示空白，
-> 用户以为没设置过，保存时还可能被空串覆盖。开发中真实发生过（schema 加到 51 项时
+> 用户以为没设置过，保存时还可能被空串覆盖。开发中真实发生过（schema 加到当期 51 项时
 > mapping 还停在 19 项），所以 `test/admin-settings.test.mjs` 里有一条断言专门守这个一致性。
+> 同一个测试文件现在还守**文档里的项数与 `ENV_SCHEMA_SIZE` 一致** —— 因为这一项的数字
+> 前后在两个地方写落后过（schema 已经是 52 项，四份文档还一起写着 51 项）。
 
 **新增一个可调配置项的完整步骤**（漏一步就会出现「设了不生效」或「页面空白」）：
 
@@ -1798,12 +2042,68 @@ curl -s -H "Authorization: Bearer <token>" \
 | T14 | CI 只构建 `linux/amd64`，arm64（Apple Silicon / 部分 NAS）拉不到镜像 | 用 `--platform linux/amd64` 走模拟能跑，但慢 | 需要时给 `docker.yml` 加 `platforms: linux/amd64,linux/arm64` + `setup-qemu-action`，构建时间约翻倍 |
 | T15 | 镜像里的 Chromium 是固定 revision，与 `package.json` 的 playwright 版本绑死 | 升级 playwright 忘记重建镜像 → 运行时报"Executable doesn't exist" | CI 已经是 push 即重建，正常流程不会漏；手动改基镜像时注意 `playwright install` 用的是 `node_modules` 里那个版本 |
 | T16 | 开发机没有 Docker，镜像只能靠 CI 构建后间接验证 | 无法本地 `docker run` 复现容器内问题 | 已在 §14.9 给出三步替代验证（静态检查 / CI 日志 / 读 Registry config）。有 Docker 的机器建议至少跑一次 `docker run` 验证 browser 引擎 |
-| T17 | 探活的 `INVALID_TOKEN` 判定偏保守（见 §6.6）：上游这个错误不带 401/403，被归到 `unknown`，不会立即判死 | 真失效的号会多探几轮才确认；`/healthz` 上看起来还是「冷却中」而不是「登录态失效」 | 想收紧就在 `classifyProbeFailure` 加文案匹配（`/INVALID_TOKEN/i`），但文案随上游改版而变，误判代价是把好号锁死 —— 当前选择宁可多探几轮 |
+| ~~T17~~ | ~~探活的 `INVALID_TOKEN` 判定偏保守（见 §6.6）：上游这个错误不带 401/403，被归到 `unknown`，不会立即判死~~ | **已修复**（随上游 `fix/dbd0406` 一起）：新增 `isAuthInvalidMessage()`，`#createSession` / `#run` / `#uploadFile` / `#fetchChallenge` 四处都认 HTTP 200 + `INVALID_TOKEN`，统一抛 `AuthExpiredError`；探活走 `#createSession`，于是自动被判成 `auth` 并立即停用 | 文案识别刻意只认精确值（`INVALID_TOKEN` 等 5 个），不认「Authorization Failed (invalid token)」这类模糊文案 —— `authFailed` 一旦置位不会自愈，误判会把好号锁 24h |
 | T18 | 探活只覆盖**直连引擎**；browser 引擎单 token、无号池，`supported()` 直接返回 false | browser 引擎下 token 失效仍然只能人工重启 | 要先给 browser 引擎做多账号（T10），探活才有意义；两者应该一起做 |
 | T19 | 配置项改动后**必须重启**才生效，没有热重载 | 改并发、超时这类「其实可以热切」的项也要中断正在进行的对话 | 大部分配置在请求路径上是读取即用，做热重载可行但要逐项确认哪些真的安全；`restartKeys` 已经标出「必须重启」的子集，可作为切入点 |
 | T20 | `settings.json` 与 `.env` 并存，同一个键可能出现在两处 | 排查「为什么是这个值」时容易看错文件 | 优先级已在 §14.8 写明（网页 > 环境变量 > .env > 默认），且 `GET /admin/api/config` 的 `values` 直接给出生效值；长期看可以去掉 `.env` 这一层 |
 | T21 | CI 只做镜像构建，**不跑测试**（`docker.yml` 明确不跑） | 破坏性改动只要能让镜像构建成功就会被合并 | 加一个 `npm test` 的 job 即可（十几行），但浏览器组需要先处理 Chromium 安装；建议先只跑轻量组 |
 | T22 | `driver.test.mjs` 用 400ms / 2500ms 这类极短超时验超时逻辑 | 机器负载高时偶发 1 例失败，容易误判成回归 | 已写入 §14.3 的「重跑一次判定偶发」；彻底解法是把超时改成可注入的假时钟，但改动面较大 |
+
+### 15.1 与上游仓库的关系（`xingling66666/fuckds`，已归档）
+
+本仓库和上游**没有共同祖先**（`git merge-base` 为空）：上游是带历史的老仓库，
+本仓库是清理后的重写（上游 1005 个文件里有大量 `profile_ds/` 浏览器缓存、
+`probe-*.tmp.mjs` 调试脚本、`.backup-*` 目录；本仓库 120 个文件）。
+所以**不能 `git merge`，只能挑提交手工移植**。
+
+拉取与比对：
+
+```bash
+git remote add upstream https://github.com/xingling66666/fuckds.git
+git fetch upstream
+git log --oneline upstream/master                    # 80 个提交
+git log --format='%h|%s' upstream/master | ...        # 按 src/ 改动量筛，见下
+```
+
+**筛选方法**：80 个提交里有一半只写 `update`。别按提交信息猜，按**改动量 + 实际 diff** 看：
+
+```bash
+# 列出所有改过 src/ 且改动量 >= 20 行的提交
+git log --format='%h|%s' upstream/master | ForEach-Object { ... git show --numstat ... }
+```
+
+**已移植（2026-12，本轮）**：
+
+| 上游提交 | 内容 | 本地落点 |
+|---|---|---|
+| `261f5b7` | 图片只收集**最后一条** user 消息，历史图片不再重复上传 | `src/openai/request.mjs#collectImages`；回归 `test/images.test.mjs` |
+| `dbd0406` | `INVALID_TOKEN`（HTTP 200 业务错误）识别为登录态失效，不再误报限流 | `isAuthInvalidMessage` + `allAuthUnavailable`；回归 `test/auth-classify.test.mjs` |
+| `0412ec6` | 拆分时不丢工具声明；工具声明永不进附件 | `src/prompt/overflow.mjs`；回归 `test/overflow.test.mjs` |
+| `e29c3ff` | 附件/图片按账号归属，换号后不再静默丢失 | `fileOwners` + 按 hash 选上传号 + 缓存按账号隔离；回归 `test/attachment-affinity.test.mjs` |
+
+**已存在、无需移植**（移植前务必先确认，否则会重复劳动）：
+
+| 上游提交 | 说明 |
+|---|---|
+| `9a0a89a` | usage 计入思考 token —— 本地 `estimateUsage` 早已如此；账号换号/停用本地更完善（带风险评估） |
+| `0b6b514` / `57172ad` / `2314e62` | 「检测到编造就掐断请求」那条因果链。本地**根本没有** `abortOnFabrication` / `STRICT_REPLY_NOTE` / `suppressRepeatedToolCalls`，只清洗不中断（见 `chat-runner.mjs` 的注释），比上游修得更彻底 |
+| `13a30a8` / `e43dc04` / `c602c45` | `<\|END\|>` 标记的过滤与独立块类型 —— 本地 `tool-text.mjs` 已实现 |
+| `5acc7c3` / `aebfc65` | prompt 段落顺序（system 置顶、协议提示词居中、user 置后）—— 本地 `build.mjs` 已如此 |
+| `ff3ee44` | 许可证改 AGPLv3 —— 本地已是；「清除已保存 API Key」本地也有 |
+
+**刻意不移植**：
+
+| 上游提交 | 为什么不 |
+|---|---|
+| `5cc43ca` | 加的是「注册」功能（`Register.jsx` 710 行 + `tools/captcha/`），本地没有这条产品线；且同一提交夹带 1000 个缓存文件 |
+| `5d9143d` / `5279551` / `d98e64e` / `ebe7ca2` | 只改 `special.mjs` 的提示词文本。本地提示词自成体系（字符数被测试和 `MAX_PROMPT_CHARS` 的隐性下界锁定），直接替换会破坏不变量 |
+| `26b7817` | 纯文档（DSML 语法说明），本地 `docs/DEVELOPMENT.md` §9 已有等价内容 |
+
+> **移植时最容易踩的坑**：上游的 `src/*.mjs` 与本地同名文件已大幅分叉
+> （`admin/routes.mjs` 差 441/656 行、`config.mjs` 差 156/479 行），
+> `git cherry-pick` 会大面积冲突且容易把本地已有的加固改回去。
+> 一律按「读上游 diff → 理解意图 → 在本地代码上重写 + 补回归测试」的方式做，
+> 并且**先写一个能复现该 bug 的测试**，确认它在修改前是红的。
 
 ---
 
@@ -1829,6 +2129,13 @@ curl -s -H "Authorization: Bearer <token>" \
 3. 鉴权/设备头：`src/direct/fingerprint.mjs#buildBrowserHeaders`；
 4. 流式帧格式变化：`src/direct/stream.mjs#applyPatch`（**改这里要同时看 `browser/stream-capture.mjs`，它复用了同一个解析器**）；
 5. PoW 算法变化：`deepseek_hash.go` + `deepseek_pow.go`。已知测试向量：`salt=testsalt`、`expire_at=1700000000`、`difficulty=1000`、`answer=42`，`go test ./...` 会跑。
+6. **业务错误码/文案变化**：`AUTH_INVALID_MESSAGES`（`client.mjs`）与 `classifyProbeFailure`。
+
+> 第 6 条是最容易漏的一类改版：上游很多错误**不是 HTTP 状态码**，而是
+> `HTTP 200 + {code, msg}`。只看 status 会得到完全错误的对外语义
+> （典型：登录态失效被当成限流）。改版后先用假 token 打一次
+> `/api/v0/chat_session/create`，把真实的 `code` / `msg` 记下来，
+> 再决定要不要加进白名单 —— **加白名单要保守**，见 §7.1。
 
 ### 16.3 加一个新的 OpenAI 兼容字段
 
@@ -1879,6 +2186,7 @@ DNS 解析后的 IP 校验、连接期再校验（防 rebinding）、不跟随�
 | 并发上不去 | ① 入口限流先挡了 ② `CONCURRENCY=1` ③ 号池只有 1 个号 ④ browser 的发送闸门 | ① 看 `429 local_rate_limited`，调 `RATE_LIMIT_PER_MINUTE` ②/④ **注意 browser 加页面不提高吞吐**（见 §6.5），吞吐由 `SEND_INTERVAL_MS` 决定 ③ direct 加 token 比调参有效（限流是"窗口内条数"） |
 | 多号时全压一个号 | `MAX_INFLIGHT_PER_ACCOUNT` 未设 | 设成 2~4，让请求摊开 |
 | 内存涨 | `fileCache`、页面池、日志 | 已有 512 条上限 / 空闲回收 |
+| **控制台打开慢** | 前端体积 / 没走压缩 / 页面没懒加载 | 用 `npm run admin:measure` 量真实传输；对照 §12.2.1 的四条约束（按需引入 / 图标子集 / 懒加载 / gzip），**别只看 `web/dist` 的磁盘大小** —— 决定快慢的是传输量 |
 
 **定位方法**：`/healthz` 返回的 `status()` 里有 `busy` / `queued` / 每号 `inflight` / `powReady`，
 先看请求到底卡在哪个闸门，再去调参数。
@@ -2019,6 +2327,39 @@ RISK_LIMITED = 15  RISK_ERROR = 5  RISK_AUTH_FAILED = 100   上限 100
 | 每号独立出口 IP | 唯一能真正解耦多号的措施，但要给 `AccountPool` 加 `proxy` 并透传给 undici 的 `Agent`，属于架构改动，不是防封调参 |
 | 对数正态拉长冷路径尾（p99 到 1.5s+） | 统计上更像人，但均值会涨 100–300ms，属于牺牲体验 |
 
+### 16.12 改控制台前端
+
+按「改了什么」对号入座，**四条体积约束不能破**（见 §12.2.1）：
+
+| 改动 | 必做的额外动作 | 漏了会怎样 |
+|---|---|---|
+| 加/改页面组件 | 无（`App.jsx` 里已有 `lazy()`，保持懒加载） | 改回静态 import 会让首屏多传 37KB |
+| **用一个新 `<mdui-xxx>` 标签** | 首屏要用的 → `mdui-setup.js` 补一行；只有懒加载页面用的 → 写到那个页面/组件自己的文件顶部 | **静默失效**：渲染成未知元素、界面错乱，控制台不报错 |
+| **把一个首屏组件挪进 `ui.jsx`** | 先想清楚：`ui.jsx` 被所有页面 import，进去就等于进主 chunk | 主 chunk 直接变大（表单控件曾因此多占 75KB） |
+| **用一个新图标名** | 跑 `npm run icons:build` 重新生成子集字体 | 那个位置显示成 `content_copy` 这样的原始文字 |
+| 装新的运行时依赖 | 先想清楚值不值 —— 主 chunk 已经 354KB | 每加一个库都直接进首屏 |
+
+改完统一跑这三步（前两步在 `npm test` 之外）：
+
+```bash
+npm run check:frontend     # 静态守卫：组件/图标是否齐全（快，几秒）
+npm run admin:build        # 构建到 web/dist
+npm run admin:verify       # 真实浏览器逐页验证（需服务在跑）
+```
+
+> `check:frontend` 和 `build-icons` 共用 `scripts/lib/frontend-scan.mjs` 的扫描逻辑，
+> 所以「检查通过」等价于「字体里的图标名齐全」，不需要两边各维护一份清单。
+>
+> 顺带一提，`brightness_auto` / `light_mode` / `dark_mode` 这三个主题图标
+> 是对象字面量里的值而不是属性值，早期版本的扫描逻辑漏掉过它们 ——
+> 而 `brightness_auto` 只在「主题 = 跟随系统」时显示，切一次主题就再也看不到，
+> 属于最难靠肉眼发现的漏网类型。
+>
+> 另一点：mdui 的组件之间有隐式依赖。`select` 内部 `import '../text-field.js'`，
+> 所以想省体积必须把 text-field / select / menu-item / switch **四个一起去掉**；
+> 只去掉 text-field 几乎不省，因为 select 又把它拉回来了。
+> 做体积实验时如果发现"删了没变"，先查这种隐式依赖，不要怀疑打包器。
+
 ---
 
 ## 17. 调试手册
@@ -2068,6 +2409,25 @@ node --test --test-concurrency=1 test/tool-text.test.mjs
 node --test --test-name-pattern="DSML" "test/*.test.mjs"
 ```
 
+### 17.5 症状 → 先查哪里
+
+按**用户看到的现象**索引，比按模块翻文档快。每一条都是真实出现过的故障。
+
+| 症状 | 最可能的原因 | 先查 |
+|---|---|---|
+| 「模型未返回正文或工具调用」，`content` 为空 | 解析出的调用被过滤掉了 | 不变量 I3；`prompt/tools.mjs#parseToolCalls` 是否又按工具名过滤了 |
+| 流式中途报 `This operation was aborted` | 有代码在「主动掐断」流 | 不变量 I4；`chat-runner.mjs` 是否又长出了 abort 分支 |
+| 客户端显示的回答停在半截 | SSE 收尾没补出尾巴 | 不变量 I6；`reconcileStreamedText` |
+| 回答里冒出 `## User:` / `RESULT:{...}` 之类 | 模型编造的协议没被剔除 | 不变量 I4；`tool-text.mjs#stripToolMarkup` |
+| 模型说读不到附件 / 莫名回「我遇到了问题」 | 上传号和发请求号不是同一个 | 不变量 I9；看 debug 日志 `附件已上传 {account}` 与本次请求实际用的号 |
+| 多轮对话后报「一条请求最多 8 张图片」 | 历史图片被重复收集 | `collectImages` 是否又扫了全部 messages（只该看最后一条 user） |
+| 工具调用参数缺必填字段 / 把声明当参数 | 模型没在正文里看到 `## Tool_functions:` | 不变量 I10；看 `attachment.moved` 里有没有 `Tool_functions` |
+| 所有号都在冷却，客户端 429 白等 | 登录态失效被当成限流 | 不变量 I11；`/healthz` 看 `authFailed` / `lastFailureKind` |
+| 控制台某个控件是空白的一条 | mdui 组件没注册 | `npm run check:frontend`；`mdui-setup.js` / `ui-form.jsx` |
+| 控制台图标显示成 `content_copy` 这样的文字 | 图标名不在子集字体里 | `npm run icons:build` 后重新构建 |
+| 发版后控制台白屏 | `index.html` 被长缓存，引用了已删除的 chunk | `admin/routes.mjs` 的 `Cache-Control`；`index.html` 必须 `no-cache` |
+| `npm test` 里 `driver.test.mjs` 偶发 1 例失败 | 已知偶发（该文件用 400ms/2500ms 极短超时） | 重跑一次；连续两次失败才当真（§14.3） |
+
 ---
 
 ## 附录 A：内部数据结构速查
@@ -2094,7 +2454,9 @@ node --test --test-name-pattern="DSML" "test/*.test.mjs"
 {
   prompt: string,               // 实际发给上游的正文（可能已拆分）
   stats: { chars, sections, systemMessages, tools },
-  attachment: null | { name, mime, buffer, chars, sections },
+  attachment: null | { name, mime, buffer, chars, sections,
+                       moved: [{ kind, chars }] },  // 诊断：哪些段被挪进了附件
+                                                   // Tool_functions 永远不该出现在这里（见 §8.3）
   text: string,                 // 权威原文（未清洗）
   reasoning: string,            // 已清洗思考
   streamedContent?: string,
@@ -2114,6 +2476,9 @@ node --test --test-name-pattern="DSML" "test/*.test.mjs"
   sessionPool,    // 预建的会话 id
   inflight,       // 在途请求数，配合 MAX_INFLIGHT_PER_ACCOUNT 摊分
   cooldownUntil, limitedCount, errorCount, lastError,
+  lastFailureKind,  // 'auth' | 'rate_limit' | 'error' | null —— 最近一次失败的种类
+                    // 只看 authFailed 不够：INVALID_TOKEN 走普通 markUnavailable 不置位，
+                    // 于是「所有 token 都废了」会被误报成 429 限流（见 §7.1）
   authFailed, lastUsedAt, requests,
   probing, lastProbeAt, probeFailures, recovered,   // 后台探活（见 §6.6）
 }
@@ -2142,6 +2507,7 @@ node --test --test-name-pattern="DSML" "test/*.test.mjs"
 |---|---|---|
 | `POW_EXPIRY_SAFETY_MS` | 5_000 | `direct/client.mjs` |
 | `AUTH_INVALID_COOLDOWN_MS` | 24h | `direct/client.mjs` |
+| `AUTH_INVALID_MESSAGES`（登录态失效文案白名单） | 5 个精确值：`INVALID_TOKEN` / `TOKEN_EXPIRED` / `TOKEN_INVALID` / `USER_NOT_FOUND` / `NOT_LOGGED_IN` | `direct/client.mjs`（见 §7.1） |
 | `MIN_PROBE_INTERVAL_MS`（探活下限） | 60_000 | `account-monitor.mjs` |
 | `DEFAULT_PROBE_INTERVAL_MS`（探活默认） | 600_000 | `account-monitor.mjs` |
 | `API_ERROR_MAX_RETRIES` / 间隔 | 3 / 500ms | `direct/client.mjs` |
@@ -2178,3 +2544,7 @@ node --test --test-name-pattern="DSML" "test/*.test.mjs"
 | `cancelCheckMask` | 0x3FF（每 1024 次检查） | `deepseek_pow.go` |
 | admin 日志读取窗口 | 512KB | `admin/routes.mjs` |
 | admin 单次提交 token 上限 | 32 | `admin/routes.mjs` |
+| gzip 压缩等级 | 6（实测 421KB→118.6KB / 17ms） | `admin/static-compress.mjs` |
+| gzip 最小压缩阈值 `MIN_SIZE` | 1024 字节 | `admin/static-compress.mjs` |
+| 压缩产物内存缓存条数 `MAX_CACHE_ENTRIES` | 32（FIFO 淘汰） | `admin/static-compress.mjs` |
+| 静态资源缓存时长 | 带 hash 产物 1 年 `immutable` / 其它 3600s / `index.html` `no-cache` | `admin/routes.mjs` |
