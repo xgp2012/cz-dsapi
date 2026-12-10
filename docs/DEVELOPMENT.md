@@ -63,6 +63,7 @@
 | I9 | **附件/图片是账号私有的**：上传用哪个号，发请求就必须回到哪个号 | `ref_file_ids` 被上游静默忽略，模型读不到内容 —— 只看到「已作为附件上传」的说明，表现为莫名回一句「我遇到了问题」或干脆不干活 | `direct/client.mjs` 的 `fileOwners` + `chat()` 钉号（见 §6.2） |
 | I10 | **工具声明必须始终出现在正文里**：拆分时不丢、永不挪进附件 | 模型看不到 schema，只能凭猜拼参数（缺必填字段 / 把工具声明当参数），几轮后停摆 | `prompt/overflow.mjs` 的 `inlineHeadText`（见 §8.3） |
 | I11 | **不要只按 HTTP 状态码判上游错误**：登录态失效是 HTTP 200 + `INVALID_TOKEN` | 全失效被误报成 429 让客户端白等；单 token 失效则完全不标记，每次白付一次 session + PoW | `direct/client.mjs#isAuthInvalidMessage`（见 §7.1） |
+| I12 | **一个账号的所有上游请求必须走同一个出口**：建会话 / 取 PoW / 补全 / 上传附件共用一个代理 | 「上传一个 IP、对话另一个 IP」是最容易被风控串起来的特征，也会让附件归属（I9）失去意义 | `direct/client.mjs#request` 统一收口（见 §6.7） |
 
 ---
 
@@ -167,6 +168,7 @@ src/anthropic/sse.mjs       Anthropic SSE writer（event: + data:）
 
 ```
 src/direct/client.mjs       DirectEngine：会话/PoW/补全/上传/换号重试
+src/direct/proxy.mjs        每号独立出口：代理解析 / 打码 / CONNECT 隧道 / fetch 适配（见 §6.7）
 src/direct/account-pool.mjs AccountPool：轮询、冷却、每号设备 ID/PoW/会话池
 src/direct/pow.mjs          PowSolver：ds-pow 子进程封装（15s 超时）
 src/direct/stream.mjs       patch 协议解析 + 增量追踪器 + SSE 切帧
@@ -804,6 +806,101 @@ unknown → TimeoutError / 上游 5xx / ECONNREFUSED / 其它
 
 > `markProbeFailure()` 返回"连续失败次数"，但探活成功会把它清零 —— 它衡量的是
 > **当前这段坏运气有多长**，不是历史总数。历史总数没有意义（token 换了就归零）。
+
+### 6.7 每号独立出口（代理，`src/direct/proxy.mjs`）
+
+**要解决的问题**：DeepSeek 的风控按「出口 IP + 设备 + 账号」关联。号池里几个号如果都从
+同一个出口 IP 发请求，**换号本身就是最明显的特征** ——「A 刚被限流，同一 IP 上 B 在 0ms 后
+发消息」是最好串的关联。给每个号配独立出口是唯一能真正解耦多号的措施（§16.11 里原本列在
+"没做、也不建议做"的那一项，现在做了）。
+
+#### 为什么不用 `undici.ProxyAgent`
+
+本项目刻意只有一个运行时依赖（playwright）。`proxy.mjs` 只做一件事：**HTTPS over HTTP(S)
+CONNECT 隧道**，用 `https.Agent#createConnection` 把隧道塞进标准请求流程：
+
+```
+parseProxy()       → { protocol, host, port, auth(Basic), label }
+TunnelAgent        → net/tls 连代理 → CONNECT host:port → 在隧道上再 TLS → 交给 http 栈
+proxyFetch()       → 返回与 fetch 对齐的最小对象：ok / status / headers.get() / body(async iterable) / text()
+serializeBody()    → FormData → multipart（附件上传依赖这条；http.request 不会替我们做）
+```
+
+**明文 http 目标**走另一条分支：按标准 HTTP 代理语义把**绝对 URI** 当请求行发给代理，
+不建隧道。生产上 `DEEPSEEK_BASE_URL` 是 https（走隧道分支），这条分支的存在意义是
+「本地镜像 / 自建反代」以及**可测性** —— 隧道分支的 TLS 腿在本地没有可信证书，测不了。
+
+#### 接线：一个账号 = 一个出口
+
+```js
+// client.mjs：四个请求点全部收口到这里（不变量 I12）
+#request(account, url, init) {
+  return account.proxy ? proxyFetch(account.proxy, url, init) : fetch(url, init);
+}
+```
+
+四个调用点：`#createSession` / `#fetchChallenge` / `#run`（补全）/ `#uploadFile`。
+**集中在一个方法里是刻意的**：新增请求点时不会漏掉代理，也不会出现「上传走直连、
+对话走代理」这种自相矛盾的组合。
+
+`TunnelAgent` 按「代理 + 目标」缓存并开 `keepAlive`：同一账号的后续请求复用隧道，
+否则每请求都要重付 TCP + CONNECT + TLS（跨机房代理上是 100ms 级）。
+**不同账号绝不共享 agent** —— 那会把两个出口混在一起，等于没做隔离。
+
+#### 配置来源与优先级
+
+| 优先级 | 来源 | 说明 |
+|---|---|---|
+| 1 | `data/auth.json` 的 `proxies[i]` | 控制台「账号」页「出口代理（每个账号一行）」写入；**重启生效** |
+| 2 | `DEEPSEEK_PROXIES` | 与 token **同序**的列表，逗号/分号/空白分隔 |
+| 3 | `DEEPSEEK_PROXY` | 单个代理，所有号共用（只适合单号；多号共用等于没隔离） |
+| 4 | — | 直连 |
+
+`config.mjs#resolveProxies` 负责合成，返回**与 tokens 等长**的数组（缺位为 `null`）。
+长度必须一致：`engine` 侧按下标取，短一个就是 `undefined` 代理。
+
+#### 保存路径：两个入口，各自的对齐语义
+
+| 入口 | 函数 | 语义 |
+|---|---|---|
+| `POST /admin/api/accounts`（保存 token） | `saveTokens(config, tokens, proxies?)` | 不传 `proxies` 时**按 token 保留**已有代理（不是按下标）——重排、删中间某个号都不会串位 |
+| `POST /admin/api/accounts/proxies`（只改代理） | `saveProxies(config, proxies)` | 与当前号池按下标对齐，空串 = 直连；写前逐个 `parseProxy` 校验，坏地址在这里就被拒 |
+
+两条都写 `data/auth.json`（`0600`）。**代理错位是静默故障**：不会报错、不会崩，
+只是「每号独立出口」这件事失效，日志里也看不出来 —— 所以 `test/account-proxy.test.mjs`
+专门锁「重排后代理跟着 token 走」。
+
+#### 失败语义
+
+代理挂了 → 该账号的请求抛 `UpstreamError`（消息里带代理地址）→ 命中 §6.2 的
+「账号级失败」路径：`markUnavailable` + 同一次请求内换下一个号重试。
+不需要为代理单独写重试逻辑，也不该把整轮请求打死。
+
+#### 边界与已知缺口
+
+- **只支持 http / https 代理**（CONNECT 隧道）。SOCKS5 需要另一套握手，`parseProxy` 直接报错，
+  不假装支持。
+- **TLS 校验保持默认**（`servername` = 目标主机名）。没有提供关闭校验的开关 ——
+  代理只应该转发流量，不该成为中间人的理由。
+- **已知未覆盖**：CONNECT 之后的 TLS 腿没有自动化测试（本地没有 localhost 的可信证书，
+  硬测只能关掉校验，那会顺手把生产代码的校验也测没）。`test/proxy.test.mjs` 覆盖的是
+  握手、认证头、错误映射、multipart 序列化、流式读取、绝对 URI 语义。
+  上真代理前建议手工冒烟一次（`DEEPSEEK_PROXY=... npm start` + 一次对话）。
+- **踩过的坑（测试抓到的）**：`new URL('https://host/x').port` 是**空串**（443 是默认端口），
+  直接拼会得到 `CONNECT host: HTTP/1.1` 这种畸形请求 —— 代理直接断连，
+  而错误只说"代理不可用"。`TunnelAgent` 里显式归一化成 `{host, port}`。
+
+#### 观测点
+
+| 位置 | 能看到什么 |
+|---|---|
+| `AccountPool.status()` 的 `proxy` | 每个号当前的出口（**打码**，`http://***@host:port`） |
+| `GET /healthz` 的 `accounts[].proxy` | 同上 |
+| `GET /admin/api/accounts` 的 `saved[].proxy` / `proxies[]` | 已保存的出口（打码）+ 编辑框初始内容 |
+| 日志 `账号池已加载 N 个 token（M 个配了独立出口代理）` | 启动时一眼看出代理有没有生效 |
+| 日志 `账号 #N 的代理配置无效，按直连处理：…` | 代理写错时**不阻断启动**，只降级 + warn |
+
+> 打码规则见 `maskProxy()`：协议 + `***@` + 主机 + 端口，**用户名和密码都不出现**。
 
 ---
 
@@ -1473,6 +1570,7 @@ ApiError(status, message, {type, code, param})
 |---|---|
 | 引擎 | `ENGINE`(direct) `POW_BIN`(bin/ds-pow) `DEEPSEEK_BASE_URL` |
 | 账号 | `DEEPSEEK_USER_TOKEN(S)` / `data/auth.json` |
+| 出口 | `DEEPSEEK_PROXIES`（与 token 同序）/ `DEEPSEEK_PROXY`（单代理共用）；控制台「账号」页写的 `data/auth.json#proxies` 优先级更高（见 §6.7） |
 | 行为 | `DEEPSEEK_THINKING`(always) `DEEPSEEK_SEARCH`(false) `DEEPSEEK_MANAGE_TOGGLES`(true) `DEFAULT_MODEL` |
 | 伪装 | `DEEPSEEK_DEVICE_PROFILE`(chrome-win) `DEEPSEEK_COLD_START`(true) `DEEPSEEK_HUMAN_TIMING`(true) |
 | 服务 | `HOST`(127.0.0.1) `PORT`(8787) `API_KEY` `CORS_ORIGIN`(*) `LOG_LEVEL`(info) |
@@ -1502,6 +1600,7 @@ ApiError(status, message, {type, code, param})
 | 直连故障切换 | `direct-failover.test.mjs` | 假 DeepSeek + **真实 `bin/ds-pow`** |
 | 直连错误分类 | `auth-classify.test.mjs`（`isAuthInvalidMessage` 精确匹配 + `allAuthUnavailable` 对外语义） | 无网络；`AccountPool` 用临时 `dataDir`，不碰真实 `data/`（见 §7.1） |
 | 附件账号归属 | `attachment-affinity.test.mjs`（上传方与发请求方必须同一个号） | 2 个假 token + 假上游 + **真实 `bin/ds-pow`**（见 §6.2） |
+| 每号出口代理 | `proxy.test.mjs`（代理解析/打码/multipart/绝对 URI/CONNECT 握手与错误映射）、`account-proxy.test.mjs`（按下标挂载/打码/坏代理降级/保存对齐/优先级） | 无网络；本地起假代理，不连真实代理（见 §6.7） |
 | 静态资源压缩 | `static-compress.test.mjs`（Accept-Encoding 解析、q=0、缓存头、Content-Length、HEAD、目录穿越） | 无网络；**自建临时 `web/dist`**，不依赖构建产物（见 §12.2.1） |
 | 直连 PoW 池 | `pow-cache.test.mjs` | 纯函数部分无依赖；「池行为」两条起**本地假上游 + 真实 `bin/ds-pow`**（黑盒验证过期件丢弃与预解复用） |
 | 账号探活 | `account-probe.test.mjs` | **无网络**：只测 `AccountPool` 的候选/恢复语义与 `classifyProbeFailure` 分级，不真的探上游（见 §6.6） |
@@ -2393,7 +2492,7 @@ RISK_LIMITED = 15  RISK_ERROR = 5  RISK_AUTH_FAILED = 100   上限 100
 | 方案 | 为什么没做 |
 |---|---|
 | 每号 60s 消息配额（主动拦截） | 单号场景下第 4 条会被本地挡住等数十秒，**直接违反「不牺牲体验」**。风险分散改由评分排序实现 |
-| 每号独立出口 IP | 唯一能真正解耦多号的措施，但要给 `AccountPool` 加 `proxy` 并透传给 undici 的 `Agent`，属于架构改动，不是防封调参 |
+| 每号独立出口 IP | 唯一能真正解耦多号的措施 | **已实现**：`src/direct/proxy.mjs`（CONNECT 隧道）+ `AccountPool.proxy` + `client.mjs#request` 统一收口；控制台「账号」页可编辑，见 §6.7 |
 | 对数正态拉长冷路径尾（p99 到 1.5s+） | 统计上更像人，但均值会涨 100–300ms，属于牺牲体验 |
 
 ### 16.12 改控制台前端
@@ -2615,6 +2714,7 @@ node --test --test-name-pattern="DSML" "test/*.test.mjs"
 
 ```js
 { index, token, deviceId,
+  proxy,          // 该号的出口代理（解析后的对象，null = 直连），见 §6.7
   powPool,        // 预解好的 PoW 数组（每项 { header, expireAt }），取走一个补一个
   powPending,     // 正在进行的共享求解（并发请求等同一个，不各自重解）
   sessionPool,    // 预建的会话 id
