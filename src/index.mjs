@@ -6,9 +6,39 @@ import { createEngine } from './engine.mjs';
 import { createServer } from './server.mjs';
 import { createAccountMonitor } from './account-monitor.mjs';
 import { minimumPromptChars } from './prompt/overflow.mjs';
+import { ENV_SCHEMA } from './admin/routes.mjs';
+import { dotEnvFile, planEnvMigration, readDotEnv } from './env-migration.mjs';
+import { loadSettings } from './settings-store.mjs';
 
 const config = loadConfig();
 const logger = createLogger(config.logLevel);
+
+/**
+ * `.env` 弃用提示（技术债 T20）。
+ *
+ * 配置的唯一权威是控制台「设置」页（写 data/settings.json）。只要 `.env` 里还有
+ * 网页也能改的项，用户就会遇到两种困惑：「改了 .env 没反应」（被 settings.json 盖住）
+ * 和「页面上的值跟我写的不一样」。
+ *
+ * 这里不自动迁移 —— 启动时改用户文件太激进（容器里可能只读、迁移失败还会污染状态）。
+ * 只提示 + 指路，真正搬运用控制台的「从 .env 导入」按钮（`POST /admin/api/config/import-env`）。
+ */
+function warnStaleDotEnv() {
+  const dotenv = readDotEnv(dotEnvFile(config.rootDir));
+  if (!dotenv.exists) return;
+  const plan = planEnvMigration({
+    dotEnv: dotenv.values,
+    schema: ENV_SCHEMA,
+    settings: loadSettings(config.settingsFile).values,
+  });
+  if (!plan.importable.length) return;
+
+  const keys = plan.importable.map((item) => item.key);
+  logger.warn(
+    `检测到 .env 里有 ${keys.length} 项可以在控制台直接改：${keys.join(', ')}`,
+  );
+  logger.warn('  建议在控制台「设置」页点「从 .env 导入」搬进 data/settings.json；之后 .env 只用于启动引导。');
+}
 
 /**
  * `MAX_PROMPT_CHARS` 有一个隐性下界：自带协议提示词 + reserve + 附件说明已经占满
@@ -24,6 +54,8 @@ if (config.runtime.maxPromptChars < promptFloor) {
   );
   logger.warn('  改回 100000 附近即可；要压低下界请先精简 src/prompt/special.mjs 的提示词。');
 }
+
+warnStaleDotEnv();
 
 /**
  * 引擎创建失败基本都是**配置没做完**（缺 token / 缺 PoW 求解器），

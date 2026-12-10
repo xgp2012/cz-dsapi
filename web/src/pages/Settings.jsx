@@ -19,6 +19,7 @@ export default function Settings() {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [importing, setImporting] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -92,6 +93,28 @@ export default function Settings() {
     }
   };
 
+  /**
+   * 把 .env 里「本页也能改」的项搬进 settings.json。
+   *
+   * 迁移只增不改：网页上已经设过的值不会被 .env 覆盖（后端 plan 阶段已过滤）。
+   */
+  const importEnv = async () => {
+    setImporting(true);
+    try {
+      const result = await adminApi('/config/import-env', { method: 'POST' });
+      toast(result.message || '已导入');
+      await load();
+      if (result.restartRequired) {
+        const ok = await askConfirm(result.message, '需要重启生效', '立即重启');
+        if (ok) await restart();
+      }
+    } catch (err) {
+      await notify(err.message, '导入失败');
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const restart = async () => {
     setRestarting(true);
     try {
@@ -146,7 +169,7 @@ export default function Settings() {
           <h1>设置</h1>
           <p className="muted">
             改完保存在数据目录的 settings.json，重启服务后生效。这里显示的是当前生效值；
-            清空某一项等于恢复默认。
+            清空某一项等于恢复默认。本页是配置的唯一权威 —— .env 只用于首次启动引导。
           </p>
         </div>
         <div className="page-actions">
@@ -162,6 +185,22 @@ export default function Settings() {
       {config.broken ? (
         <Banner tone="warn" icon="warning">
           settings.json 读取失败，当前显示的是环境变量 / 默认值。保存一次即可覆盖修复。
+        </Banner>
+      ) : null}
+
+      {config.dotenv?.exists && config.dotenv.importable?.length ? (
+        <Banner
+          tone="info"
+          icon="move_to_inbox"
+          actions={
+            <Btn variant="tonal" loading={importing} disabled={!writable} onClick={importEnv}>
+              从 .env 导入（{config.dotenv.importable.length} 项）
+            </Btn>
+          }
+        >
+          项目根目录的 .env 里还有 {config.dotenv.importable.length} 项可以在本页改：
+          {config.dotenv.importable.map((item) => item.key).join(' / ')}。
+          导入后它们会写进 settings.json，.env 就只剩启动引导作用，不必再维护两处。
         </Banner>
       ) : null}
 

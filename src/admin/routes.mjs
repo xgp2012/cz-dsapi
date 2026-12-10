@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { ApiError } from '../errors.mjs';
 import { escapeHtml, readJsonBody, requireApiKey, sendHtml, sendJson } from '../http.mjs';
 import { acceptsGzip, planFor } from './static-compress.mjs';
+import { applyEnvMigration, planEnvMigration, readDotEnv } from '../env-migration.mjs';
 import { loadTokens, maskToken, normalizeUserToken, saveTokens } from '../auth.mjs';
 import { createEngine } from '../engine.mjs';
 import { modelsResponse } from '../openai/response.mjs';
@@ -76,7 +77,7 @@ export function detectRuntimeMode({ execPath = process.execPath, env = process.e
  *
  * 顺序按「最常调 → 最少调」排，因为页面是按这个顺序渲染的。
  */
-const ENV_SCHEMA = [
+export const ENV_SCHEMA = [
   { key: 'ENGINE', group: '基础', label: '引擎', type: 'select', options: ['direct', 'auto', 'browser'], help: 'direct 直连最快；browser 用 Playwright 驱动真实网页' },
   { key: 'DEEPSEEK_THINKING', group: '基础', label: '深度思考', type: 'select', options: ['always', 'auto', 'never'], help: 'always 默认打开；请求里传 thinking:false 可单次关闭' },
   { key: 'DEEPSEEK_SEARCH', group: '基础', label: '智能搜索', type: 'boolean', help: '让网页版默认打开「智能搜索」' },
@@ -284,6 +285,17 @@ export function createAdminHandler({ config, logger, web, server }) {
     if (route === 'PUT /admin/api/config') {
       const body = await readJsonBody(req, 2 * 1024 * 1024);
       return sendJson(res, 200, saveConfig(body));
+    }
+
+    /**
+     * 把 `.env` 里「网页也能改」的项搬进 settings.json（技术债 T20）。
+     *
+     * 为什么需要这个接口：只要 `.env` 里还有配置，用户就会遇到
+     * 「改了 .env 没反应」（被 settings.json 盖住）和「页面上显示的值跟我写的不一样」
+     * 两种困惑。一键迁移之后 `.env` 只剩启动引导作用，网页就是唯一权威。
+     */
+    if (route === 'POST /admin/api/config/import-env') {
+      return sendJson(res, 200, importDotEnv());
     }
 
     if (route === 'GET /admin/api/logs') {
@@ -507,6 +519,8 @@ export function createAdminHandler({ config, logger, web, server }) {
       broken: saved.broken,
       schema: ENV_SCHEMA,
       values,
+      // `.env` 里还剩哪些「其实可以在本页改」的项 —— 前端据此显示迁移提示
+      dotenv: buildDotenvReport(saved.values),
       restartKeys: [
         'ENGINE',
         'HOST',
@@ -594,6 +608,71 @@ export function createAdminHandler({ config, logger, web, server }) {
       settingsFile: target,
       restartRequired: true,
       message: '已保存，重启服务后生效。',
+    };
+  }
+
+  /**
+   * `.env` 的迁移报告：哪些键还能搬、哪些不搬、为什么。
+   *
+   * 只读，不改任何文件 —— 「设置」页每次刷新都会调它，不能有副作用。
+   */
+  function buildDotenvReport(settingsValues) {
+    const dotenv = readDotEnv(envFile);
+    const plan = planEnvMigration({
+      dotEnv: dotenv.values,
+      schema: ENV_SCHEMA,
+      settings: settingsValues ?? loadSettings(config.settingsFile).values,
+    });
+    return {
+      file: envFile,
+      exists: dotenv.exists,
+      error: dotenv.error,
+      importable: plan.importable,
+      skipped: plan.skipped,
+    };
+  }
+
+  /**
+   * 执行迁移：把 `.env` 里可网页改的项写进 settings.json。
+   *
+   * 只增不改 —— 用户在网页上显式设过的值不会被 `.env` 覆盖（plan 阶段已过滤）。
+   */
+  function importDotEnv() {
+    const target = config.settingsFile;
+    if (!settingsWritable(target)) {
+      throw new ApiError(
+        409,
+        `配置目录不可写：${path.dirname(target)}\n` +
+          '容器里请确认已挂载可写的数据卷：-v cz-dsapi-data:/app/data',
+        { code: 'settings_not_writable' },
+      );
+    }
+
+    const dotenv = readDotEnv(envFile);
+    if (!dotenv.exists) {
+      return { ok: true, imported: [], skipped: [], settingsFile: target, message: '没有找到 .env，无需迁移。' };
+    }
+    if (dotenv.error) {
+      throw new ApiError(409, `读不到 .env：${dotenv.error}`, { code: 'dotenv_unreadable' });
+    }
+
+    const plan = planEnvMigration({
+      dotEnv: dotenv.values,
+      schema: ENV_SCHEMA,
+      settings: loadSettings(target).values,
+    });
+    const { imported } = applyEnvMigration(target, plan.importable);
+    if (imported.length) log.info('已从 .env 导入配置到 settings.json', { keys: imported, file: target });
+
+    return {
+      ok: true,
+      imported,
+      skipped: plan.skipped,
+      settingsFile: target,
+      restartRequired: imported.length > 0,
+      message: imported.length
+        ? `已从 .env 导入 ${imported.length} 项，重启服务后生效。之后可以删掉 .env 里这些键。`
+        : '没有需要导入的项（可能已经在网页设置里了）。',
     };
   }
 
