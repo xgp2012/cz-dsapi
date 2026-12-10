@@ -83,6 +83,8 @@ export class ProxyPool {
     this.healthy = [];
     /** 冷却中的代理：label → 恢复时间戳 */
     this.cooldowns = new Map();
+    /** 粘性分配：账号下标 → 出口 label（刷新后仍然保留，见 assign） */
+    this.assignments = new Map();
     /** 诊断：上次刷新拉了多少、探活通过多少、失败原因 */
     this.lastRefreshAt = 0;
     this.lastError = null;
@@ -187,20 +189,44 @@ export class ProxyPool {
   }
 
   /**
-   * 给第 index 个账号分配出口。
+   * 给第 index 个账号分配出口。**粘性**：一旦分过，就记住它，直到那个出口消失或冷却。
    *
-   * 稳定优先：池子不变时同一个号永远拿到同一个代理；代理在冷却时才顺延。
-   * 池子为空返回 null（调用方回落到直连 / 手工配置）。
+   * 为什么不能用「按下标取模」：`healthy` 是按探活耗时排序的，一次刷新（某个代理变快/变慢，
+   * 或者新加了一个）就会让所有账号的出口集体换一遍。出口 IP 频繁变化本身就是风控特征，
+   * 那样等于把"每号独立出口"做成了"每轮换一次出口"，比不配代理还糟。
+   *
+   * 所以：先看记忆里的分配还在不在 → 在就用它；不在（被剔除/冷却）才重新挑一个
+   * **当前分到账号最少**的（同分按 label 排序，保证确定性），并记住。
    */
   assign(index, now = Date.now()) {
     if (!this.healthy.length) return null;
-    const count = this.healthy.length;
-    for (let i = 0; i < count; i += 1) {
-      const proxy = this.healthy[(index + i) % count];
-      const until = this.cooldowns.get(proxy.label) ?? 0;
-      if (until <= now) return proxy;
+
+    const usable = (proxy) => (this.cooldowns.get(proxy.label) ?? 0) <= now;
+    const previous = this.assignments.get(index);
+    if (previous) {
+      const kept = this.healthy.find((proxy) => proxy.label === previous);
+      if (kept && usable(kept)) return kept;
     }
-    return null; // 全在冷却
+
+    // 每个出口当前被分给了几个账号（用于尽量摊开）
+    const load = new Map();
+    for (const label of this.assignments.values()) load.set(label, (load.get(label) ?? 0) + 1);
+
+    const candidates = this.healthy.filter(usable);
+    if (!candidates.length) return null; // 全在冷却
+
+    let best = null;
+    let bestLoad = Infinity;
+    for (const proxy of [...candidates].sort((a, b) => a.label.localeCompare(b.label))) {
+      const count = load.get(proxy.label) ?? 0;
+      if (count < bestLoad) {
+        best = proxy;
+        bestLoad = count;
+      }
+    }
+
+    if (best) this.assignments.set(index, best.label);
+    return best;
   }
 
   /** 某个出口失败：冷却一段时间（默认 5 分钟），下次刷新前不再分给它 */

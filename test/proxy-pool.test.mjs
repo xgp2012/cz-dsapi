@@ -150,6 +150,69 @@ test('assign：池子为空时返回 null（不回退到"随便找个代理"）'
   assert.equal(pool.assign(0), null);
 });
 
+test('assign：刷新后列表顺序变了，已分配的出口不跟着变（粘性）', async () => {
+  const { log } = quietLogger();
+  // 探活耗时可变：第一轮 A 快，第二轮 B 快 → healthy 的顺序会翻转
+  const latency = { A: 10, B: 50 };
+  const pool = new ProxyPool({
+    sources: ['http://list.example/x'],
+    logger: log,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => '10.0.0.1:1\n10.0.0.2:2\n' }),
+    probe: async (proxy) => ({ ok: true, ms: proxy.host === '10.0.0.1' ? latency.A : latency.B }),
+  });
+
+  await pool.refresh();
+  const first = pool.assign(0);
+  assert.equal(first.host, '10.0.0.1', '第一轮 A 更快，排在前面');
+
+  // 第二轮 B 更快 → healthy 变成 [B, A]
+  latency.A = 90;
+  latency.B = 5;
+  await pool.refresh();
+  assert.equal(pool.healthy[0].host, '10.0.0.2', '前提：刷新后顺序真的翻转了');
+
+  assert.equal(
+    pool.assign(0).host,
+    '10.0.0.1',
+    '已经分出去的出口必须保持不变 —— 否则每刷新一次就换一次 IP，比不配代理还糟',
+  );
+});
+
+test('assign：原来的出口消失了才重新分配', async () => {
+  const { log } = quietLogger();
+  let list = '10.0.0.1:1\n10.0.0.2:2\n';
+  const pool = new ProxyPool({
+    sources: ['http://list.example/x'],
+    logger: log,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => list }),
+    probe: async () => ({ ok: true, ms: 1 }),
+  });
+
+  await pool.refresh();
+  assert.equal(pool.assign(0).host, '10.0.0.1');
+
+  list = '10.0.0.2:2\n'; // 把 A 从池子里摘掉
+  await pool.refresh();
+  assert.equal(pool.assign(0).host, '10.0.0.2', '原来的出口没了，才换到剩下的那个');
+});
+
+test('assign：多账号尽量摊开（优先分给当前账号最少的出口）', async () => {
+  const { log } = quietLogger();
+  const pool = new ProxyPool({
+    sources: ['http://list.example/x'],
+    logger: log,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => '10.0.0.1:1\n10.0.0.2:2\n' }),
+    probe: async () => ({ ok: true, ms: 1 }),
+  });
+  await pool.refresh();
+
+  const a0 = pool.assign(0);
+  const a1 = pool.assign(1);
+  assert.notEqual(a0.host, a1.host, '两个号要分到两个出口');
+  // 第三个号：两个出口各 1 个账号，回到「分到最少」的那批里按 label 取第一个
+  assert.equal(pool.assign(2).host, a0.host);
+});
+
 test('status：只暴露打码后的出口，凭据不出网', async () => {
   const { log } = quietLogger();
   const pool = new ProxyPool({
