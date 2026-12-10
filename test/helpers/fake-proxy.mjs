@@ -88,8 +88,9 @@ function pipe(a, b) {
  *   reply 非 0 时直接返回该应答码（用于测错误映射）
  */
 export async function startSocks5({ username, password, reply = 0 } = {}) {
-  const seen = { methods: null, auth: null, target: null };
+  const seen = { connections: 0, methods: null, auth: null, target: null };
   const server = net.createServer(async (socket) => {
+    seen.connections += 1;
     try {
       const reader = createReader(socket);
       const head = await reader.read(2);
@@ -161,8 +162,9 @@ export async function startSocks5({ username, password, reply = 0 } = {}) {
  * SOCKS4a 额外在 USERID 之后跟 HOSTNAME\0（IP 固定 0.0.0.1）
  */
 export async function startSocks4({ reply = 0x5a } = {}) {
-  const seen = { version: null, command: null, ip: null, user: null, hostname: null, port: null };
+  const seen = { connections: 0, version: null, command: null, ip: null, user: null, hostname: null, port: null };
   const server = net.createServer(async (socket) => {
+    seen.connections += 1;
     try {
       const reader = createReader(socket);
       const head = await reader.read(2);
@@ -201,7 +203,7 @@ export async function startSocks4({ reply = 0x5a } = {}) {
 
 /** 假 HTTP CONNECT 代理：只记录 CONNECT 请求行与认证头，回完状态就断开 */
 export async function startHttpConnect({ status = 200 } = {}) {
-  const seen = { method: null, url: null, auth: null };
+  const seen = { connections: 0, method: null, url: null, auth: null };
   const server = net.createServer((socket) => {
     let buf = '';
     const onData = (chunk) => {
@@ -218,6 +220,52 @@ export async function startHttpConnect({ status = 200 } = {}) {
       // 立刻断开：模拟「代理接受了 CONNECT 但不转发」。
       // 否则客户端会在隧道上等 TLS 握手直到超时，测试被挂住。
       socket.end();
+    };
+    socket.on('data', onData);
+  });
+
+  const port = await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+  });
+  return { port, seen, close: () => { server.closeAllConnections?.(); server.close(); } };
+}
+
+/**
+ * **真的会转发**的 HTTP CONNECT 代理。
+ *
+ * 与上面的 `startHttpConnect` 的区别：那个只验证"握手长什么样"，回完 200 就断开；
+ * 这个会把隧道真正建起来（连目标 + pipe），用于 `scripts/verify-proxy.mjs` 的
+ * 端到端验证（TLS 腿必须真的能走通）。
+ */
+export async function startHttpConnectTunnel() {
+  const seen = { connections: 0, method: null, url: null, auth: null };
+  const server = net.createServer((socket) => {
+    seen.connections += 1;
+    let buf = '';
+    const onData = (chunk) => {
+      buf += chunk.toString('latin1');
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      socket.off('data', onData);
+      const lines = buf.slice(0, end).split('\r\n');
+      const [method, url] = lines[0].split(' ');
+      seen.method = method;
+      seen.url = url;
+      seen.auth = lines.find((l) => /^proxy-authorization:/i.test(l))?.split(': ')[1] ?? null;
+
+      if (method !== 'CONNECT') {
+        socket.end('HTTP/1.1 405 Method Not Allowed\r\n\r\n');
+        return;
+      }
+      const [host, portText] = url.split(':');
+      const upstream = net.connect({ host, port: Number(portText || 443) });
+      upstream.once('connect', () => {
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        pipe(socket, upstream);
+      });
+      upstream.once('error', () => {
+        socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      });
     };
     socket.on('data', onData);
   });

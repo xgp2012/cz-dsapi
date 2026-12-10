@@ -34,7 +34,8 @@
     "admin:measure": "node scripts/measure-admin-load.mjs",
     "admin:timeline": "node scripts/measure-timeline.mjs",
     "bench": "node scripts/bench-hotpaths.mjs",
-    "bench:ipc": "node scripts/bench-go-ipc.mjs"
+    "bench:ipc": "node scripts/bench-go-ipc.mjs",
+    "verify:proxy": "node scripts/verify-proxy.mjs"
   },
   "dependencies": {
     "playwright": "^1.49.1"

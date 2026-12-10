@@ -36,6 +36,7 @@ export default function Accounts({ hasToken, onConfigured }) {
   /** 出口代理：一行一个，与已保存 token 同序；空行 = 直连 */
   const [proxyDraft, setProxyDraft] = useState('');
   const [savingProxy, setSavingProxy] = useState(false);
+  const [refreshingPool, setRefreshingPool] = useState(false);
 
   // 是否处于"首次配置"状态：服务端说没有 token，且本地也确实没存过
   const needsSetup = hasToken === false && !(data?.savedCount > 0);
@@ -121,6 +122,20 @@ export default function Accounts({ hasToken, onConfigured }) {
       await notify(err.message, '保存出口代理失败');
     } finally {
       setSavingProxy(false);
+    }
+  };
+
+  /** 立即刷新代理池：重新拉列表 + 探活（不影响正在跑的请求） */
+  const refreshPool = async () => {
+    setRefreshingPool(true);
+    try {
+      const result = await adminApi('/accounts/proxy-pool/refresh', { method: 'POST' });
+      toast(`池子已刷新：可用 ${result.healthy} 个（候选 ${result.candidates}，${result.ms}ms）`);
+      await load();
+    } catch (err) {
+      await notify(err.message, '刷新代理池失败');
+    } finally {
+      setRefreshingPool(false);
     }
   };
 
@@ -362,8 +377,9 @@ export default function Accounts({ hasToken, onConfigured }) {
       >
         <Banner tone="info" icon="dns">
           几个号共用同一个出口 IP 时，「换号」本身就是最容易被风控串起来的特征。
-          给每个号配独立出口是唯一能真正解耦多号的措施。只支持 http / https 代理
-          （CONNECT 隧道），支持 <code>user:pass@host:port</code> 形式；写进
+          给每个号配独立出口是唯一能真正解耦多号的措施。支持
+          <code>http / https / socks4 / socks4a / socks5 / socks5h</code>，
+          凭据写成 <code>user:pass@host:port</code>；写进
           <code>data/auth.json</code> 的 <code>proxies</code> 字段。
           页面上只回显<b>打码后</b>的地址 —— 带 <code>***</code> 的行表示保持原值不变，
           清空该行才是取消代理。
@@ -380,6 +396,67 @@ export default function Accounts({ hasToken, onConfigured }) {
               : '号池是空的，先加 token'
           }
         />
+      </Card>
+
+      <Card
+        title="出口代理池"
+        subtitle={
+          data?.proxyPool
+            ? `可用 ${data.proxyPool.healthy} / 候选 ${data.proxyPool.candidates} · 冷却 ${data.proxyPool.cooling} · 每 ${Math.round((data.proxyPool.refreshMs ?? 0) / 60000)} 分钟自动刷新`
+            : '没有配置来源（在「设置」页填 DEEPSEEK_PROXY_POOL_SOURCES）'
+        }
+        actions={
+          data?.proxyPool ? (
+            <Btn variant="tonal" icon="refresh" loading={refreshingPool} onClick={refreshPool}>
+              立即刷新
+            </Btn>
+          ) : null
+        }
+      >
+        {data?.proxyPool ? (
+          <>
+            {data.proxyPool.lastError ? (
+              <Banner tone="warn" icon="warning">
+                上次刷新有部分来源失败：{data.proxyPool.lastError}
+              </Banner>
+            ) : null}
+            <div className="table-wrap">
+              <table className="data">
+                <tbody>
+                  <tr>
+                    <td>可用出口</td>
+                    <td className="numeric">{data.proxyPool.healthy}</td>
+                  </tr>
+                  <tr>
+                    <td>上次刷新</td>
+                    <td>
+                      {data.proxyPool.lastRefreshAt
+                        ? new Date(data.proxyPool.lastRefreshAt).toLocaleString('zh-CN', { hour12: false })
+                        : '还没刷新过'}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>出口列表（打码）</td>
+                    <td className="mono">
+                      {(data.proxyPool.proxies ?? []).length
+                        ? (data.proxyPool.proxies ?? []).join('  ')
+                        : '—'}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p className="muted" style={{ marginTop: 8 }}>
+              池子只给「没手工配代理」的账号补空缺；同一个号在池子不变时始终用同一个出口
+              （出口 IP 频繁变化本身就是风控特征）。出口挂了会被冷却 5 分钟，并在同一次请求里换号。
+            </p>
+          </>
+        ) : (
+          <Empty>
+            代理池没启用。在「设置」页把 DEEPSEEK_PROXY_POOL_SOURCES 填成代理列表的 URL 或本地文件路径
+            （每行一个），保存后重启服务。
+          </Empty>
+        )}
       </Card>
 
       <Card

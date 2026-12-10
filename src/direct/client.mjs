@@ -455,13 +455,24 @@ export class DirectEngine {
    * 也违反不变量 I9 的同一账号语义。集中在这里，新增请求点时不会漏。
    */
   #request(account, url, init) {
-    return account.proxy ? proxyFetch(account.proxy, url, init) : fetch(url, init);
+    if (!account.proxy) return fetch(url, init);
+    // 代理层的失败要归类成**账号级失败**（UpstreamError），否则它会以普通 Error
+    // 冒到客户端，而不会触发「冷却这个号 + 换下一个号」—— 出口挂了等于这个号暂时
+    // 不能用，这正是账号级语义（见 §6.7 的失败语义）。code 单独给一个，便于排查。
+    return proxyFetch(account.proxy, url, init).catch((err) => {
+      throw new UpstreamError(`出口代理不可用：${err.message}`, { code: 'proxy_unavailable' });
+    });
   }
 
   /** 上游 host:port（代理探活用它做 TLS 握手，不发 HTTP 请求） */
   #upstreamTarget() {
     const url = new URL(this.baseUrl);
-    return { host: url.hostname, port: Number(url.port || 443) };
+    return {
+      host: url.hostname,
+      port: Number(url.port || 443),
+      // http 目标不做 TLS（否则本地镜像 / 自建反代会被探活判死）
+      secure: url.protocol === 'https:',
+    };
   }
 
   /**

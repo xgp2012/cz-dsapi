@@ -281,6 +281,25 @@ export function createAdminHandler({ config, logger, web, server }) {
       }
     }
 
+    /**
+     * 立即刷新代理池（探活一批新出口）。
+     *
+     * 与 `accounts/probe` 的分工：那个复检**账号**登录态，这个复检**出口**可用性。
+     * 池子没配来源时明确报 400，而不是静默成功 —— 否则用户会以为"刷新了但没变化"。
+     */
+    if (route === 'POST /admin/api/accounts/proxy-pool/refresh') {
+      if (!web.proxyPool) {
+        throw new ApiError(400, '没有配置代理池来源：请在「设置」页填 DEEPSEEK_PROXY_POOL_SOURCES 后重启');
+      }
+      const startedAt = Date.now();
+      await web.proxyPool.refresh();
+      return sendJson(res, 200, {
+        ok: true,
+        ms: Date.now() - startedAt,
+        ...web.proxyPool.status(),
+      });
+    }
+
     if (route === 'POST /admin/api/accounts') {
       const body = await readJsonBody(req, 2 * 1024 * 1024);
       return sendJson(res, 200, saveAccounts(body));
@@ -405,6 +424,8 @@ export function createAdminHandler({ config, logger, web, server }) {
       engine: status.engine,
       token: status.token,
       probeIntervalMs: config.runtime.accountProbeIntervalMs ?? 0,
+      // 代理池状态（没配来源时 null）：健康数 / 候选数 / 冷却数 / 上次刷新 / 最近错误
+      proxyPool: status.proxyPool ?? null,
       // 有几个号正躺在「停用/冷却」里，控制台可以据此提示"可点立即复检"
       needsProbe: (status.accounts ?? []).filter((a) => a.authFailed || !a.available).length,
     };

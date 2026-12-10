@@ -1,0 +1,353 @@
+#!/usr/bin/env node
+/**
+ * 代理出口的**真实**端到端验证。
+ *
+ * 与 `npm test` 的分工：
+ *   - 单测（test/proxy*.test.mjs）验证握手字节、错误映射、分配逻辑，**不联网**；
+ *   - 这个脚本验证「隧道 + TLS 真的能走通」和「代理池真的能让不同账号走不同出口」，
+ *     需要真实网络与真实代理进程 —— 按 §14.1 的规矩，这类验证放脚本，不进 `npm test`。
+ *
+ * 用法：
+ *   node scripts/verify-proxy.mjs                 # 全部
+ *   node scripts/verify-proxy.mjs --only protocols
+ *   node scripts/verify-proxy.mjs --target https://example.com/   # 换验证目标
+ *
+ * 默认验证目标就是本服务的上游（`DEEPSEEK_BASE_URL`，默认 chat.deepseek.com）——
+ * 只发一个 GET /，不碰任何 API，也不消耗账号额度。
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+import { destroyProxyAgents, maskProxy, parseProxy, proxyFetch } from '../src/direct/proxy.mjs';
+import {
+  startHttpConnect,
+  startHttpConnectTunnel,
+  startSocks4,
+  startSocks5,
+} from '../test/helpers/fake-proxy.mjs';
+
+const root = path.resolve(import.meta.dirname, '..');
+const only = (() => {
+  const i = process.argv.indexOf('--only');
+  return i > -1 ? process.argv[i + 1] : null;
+})();
+const targetUrl = (() => {
+  const i = process.argv.indexOf('--target');
+  if (i > -1) return process.argv[i + 1];
+  return (process.env.DEEPSEEK_BASE_URL || 'https://chat.deepseek.com').replace(/\/+$/, '');
+})();
+
+const results = [];
+const check = (name, ok, extra = '') => {
+  results.push({ name, ok, extra });
+  console.log(`${ok ? '\x1b[32m✔\x1b[0m' : '\x1b[31m✖\x1b[0m'} ${name}${extra ? `  \x1b[90m${extra}\x1b[0m` : ''}`);
+};
+const section = (title) => console.log(`\n\x1b[1m--- ${title} ---\x1b[0m`);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ------------------------------------------------------------------ *
+ * A. 六种协议写法：隧道 + TLS 到真实上游
+ * ------------------------------------------------------------------ */
+
+async function verifyProtocols() {
+  section(`协议端到端（目标 ${targetUrl}）`);
+  const url = `${targetUrl}/`;
+  const httpProxy = await startHttpConnectTunnel();
+  const socks5Proxy = await startSocks5();
+  const socks4Proxy = await startSocks4();
+
+  const cases = [
+    ['http', `http://127.0.0.1:${httpProxy.port}`],
+    ['socks5', `socks5://127.0.0.1:${socks5Proxy.port}`],
+    ['socks5h', `socks5h://127.0.0.1:${socks5Proxy.port}`],
+    ['socks4', `socks4://127.0.0.1:${socks4Proxy.port}`],
+    ['socks4a', `socks4a://127.0.0.1:${socks4Proxy.port}`],
+  ];
+
+  for (const [label, raw] of cases) {
+    const started = Date.now();
+    try {
+      const res = await proxyFetch(parseProxy(raw), url, { method: 'GET' });
+      const ms = Date.now() - started;
+      // 只要拿到 HTTP 状态就说明：代理握手成功 + 隧道通 + TLS 握手成功 + 收到响应
+      check(
+        `${label}：隧道 + TLS 到真实上游`,
+        typeof res.status === 'number' && res.status < 500,
+        `HTTP ${res.status}，${ms}ms`,
+      );
+      await res.text().catch(() => '');
+    } catch (err) {
+      check(`${label}：隧道 + TLS 到真实上游`, false, err.message);
+    }
+  }
+
+  // https 代理：需要「到代理这一段」的证书可信。本地自签证书客户端会（也应该）拒绝，
+  // 所以这里不伪造，只说明清楚 —— 真实的 https 代理请用 --https-proxy 指定。
+  const httpsProxy = process.argv.indexOf('--https-proxy');
+  if (httpsProxy > -1) {
+    const raw = process.argv[httpsProxy + 1];
+    try {
+      const res = await proxyFetch(parseProxy(raw), url, { method: 'GET' });
+      check('https 代理：隧道 + TLS 到真实上游', res.status < 500, `HTTP ${res.status}`);
+      await res.text().catch(() => '');
+    } catch (err) {
+      check('https 代理：隧道 + TLS 到真实上游', false, err.message);
+    }
+  } else {
+    console.log(
+      '  \x1b[33m·\x1b[0m https:// 代理跳过：本地没有可信证书（自签会被正确拒绝）。' +
+        '要验证请用 --https-proxy https://user:pass@host:port',
+    );
+  }
+
+  httpProxy.close();
+  socks5Proxy.close();
+  socks4Proxy.close();
+  destroyProxyAgents();
+}
+
+/* ------------------------------------------------------------------ *
+ * B. 失败场景：错误必须可读
+ * ------------------------------------------------------------------ */
+
+async function verifyFailures() {
+  section('失败场景');
+  const url = `${targetUrl}/`;
+
+  // 1) 代理端口没人监听
+  const dead = http.createServer();
+  const deadPort = await new Promise((r) => dead.listen(0, '127.0.0.1', () => r(dead.address().port)));
+  await new Promise((r) => dead.close(r));
+  try {
+    await proxyFetch(parseProxy(`http://127.0.0.1:${deadPort}`), url);
+    check('代理连不上：报错', false, '竟然成功了');
+  } catch (err) {
+    check('代理连不上：报错带代理地址', /代理 http:\/\/127\.0\.0\.1:\d+ 不可用/.test(err.message), err.message.slice(0, 80));
+  }
+
+  // 2) SOCKS5 认证失败
+  const authProxy = await startSocks5({ username: 'u', password: 'right' });
+  try {
+    await proxyFetch(parseProxy(`socks5h://u:wrong@127.0.0.1:${authProxy.port}`), url);
+    check('SOCKS5 认证失败：报错', false, '竟然成功了');
+  } catch (err) {
+    check('SOCKS5 认证失败：错误可读', /认证失败/.test(err.message), err.message.slice(0, 80));
+  }
+  authProxy.close();
+
+  // 3) CONNECT 被代理拒绝（407）
+  const rejectProxy = await startHttpConnect({ status: 407 });
+  try {
+    await proxyFetch(parseProxy(`http://127.0.0.1:${rejectProxy.port}`), url);
+    check('CONNECT 被拒：报错', false, '竟然成功了');
+  } catch (err) {
+    check('CONNECT 407：错误里带状态行', /代理拒绝 CONNECT（HTTP\/1\.1 407/.test(err.message), err.message.slice(0, 80));
+  }
+  rejectProxy.close();
+  destroyProxyAgents();
+}
+
+/* ------------------------------------------------------------------ *
+ * C. 代理池端到端：两个账号真的从两个出口出去
+ * ------------------------------------------------------------------ */
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = http.createServer();
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+function startProcess(args, env) {
+  const child = spawn(process.execPath, args, {
+    cwd: root,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, ...env },
+  });
+  let log = '';
+  child.stdout.on('data', (c) => (log += c));
+  child.stderr.on('data', (c) => (log += c));
+  return { child, log: () => log };
+}
+
+async function waitFor(url, ms = 20_000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) return true;
+    } catch {
+      /* 还没起来 */
+    }
+    if (Date.now() > deadline) return false;
+    await sleep(150);
+  }
+}
+
+async function verifyPool() {
+  section('代理池端到端（真服务进程 + 两个真 SOCKS5 出口）');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'czdsapi-verify-pool-'));
+  const listFile = path.join(dataDir, 'proxies.txt');
+
+  const proxyA = await startSocks5();
+  const proxyB = await startSocks5();
+  fs.writeFileSync(listFile, `socks5://127.0.0.1:${proxyA.port}\nsocks5://127.0.0.1:${proxyB.port}\n`, 'utf8');
+  fs.writeFileSync(
+    path.join(dataDir, 'auth.json'),
+    JSON.stringify({ tokens: ['verify-token-aaaaaaaa', 'verify-token-bbbbbbbb'] }),
+  );
+
+  // 假上游：池子探活会连它的 host:port（http 目标不做 TLS，见 probeProxy）
+  const upstream = startProcess([path.join(root, 'test', 'e2e', 'fake-upstream.mjs')], { FAKE_PORT: '0' });
+  const upstreamUrl = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('假上游启动超时')), 10_000);
+    const onData = (chunk) => {
+      const text = String(chunk);
+      // 假上游打印的是 {"ready":true,"url":"http://127.0.0.1:PORT"}
+      const m = text.match(/"url":"([^"]+)"/);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[1]);
+      }
+    };
+    upstream.child.stdout.on('data', onData);
+  });
+
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const service = startProcess([path.join(root, 'src', 'index.mjs')], {
+    DATA_DIR: dataDir,
+    PORT: String(port),
+    HOST: '127.0.0.1',
+    LOG_LEVEL: 'info',
+    WARMUP: 'false',
+    SAVE_ARTIFACTS: 'false',
+    RATE_LIMIT_ENABLED: 'false',
+    ENGINE: 'direct',
+    DEEPSEEK_USER_TOKEN: '',
+    API_KEY: '',
+    DEEPSEEK_BASE_URL: upstreamUrl,
+    POW_BIN: path.join(root, 'bin', 'ds-pow'),
+    DEEPSEEK_PROXY_POOL_SOURCES: listFile,
+    PROXY_POOL_REFRESH_MS: '60000',
+  });
+
+  try {
+    if (!(await waitFor(`${base}/healthz`))) {
+      check('服务启动', false, service.log().slice(-300));
+      return;
+    }
+    check('服务启动', true);
+
+    // 等池子探活完（两个候选，很快）
+    let pool = null;
+    for (let i = 0; i < 60; i += 1) {
+      const h = await (await fetch(`${base}/healthz`)).json();
+      pool = h.proxyPool;
+      if (pool?.healthy >= 2) break;
+      await sleep(250);
+    }
+    check('池子探活出 2 个可用出口', pool?.healthy === 2, JSON.stringify({ candidates: pool?.candidates, healthy: pool?.healthy, err: pool?.lastError }));
+
+    const health = await (await fetch(`${base}/healthz`)).json();
+    const proxies = (health.accounts ?? []).map((a) => a.proxy);
+    check('两个账号分到不同出口', proxies.length === 2 && proxies[0] !== proxies[1], JSON.stringify(proxies));
+    check(
+      '出口在状态里是打码的（无凭据时即 protocol://host:port）',
+      proxies.every((p) => /^socks5:\/\/127\.0\.0\.1:\d+$/.test(p ?? '')),
+      JSON.stringify(proxies),
+    );
+
+    // 两个请求 → 两个出口都该被用到
+    const ask = () =>
+      fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'deepseek-flash', messages: [{ role: 'user', content: '你好' }] }),
+      }).then((r) => r.json());
+
+    const r1 = await ask();
+    await sleep(200);
+    const r2 = await ask();
+    check('两个请求都成功', Boolean(r1?.choices?.[0]?.message) && Boolean(r2?.choices?.[0]?.message), '');
+    check('出口 A 收到过连接', proxyA.seen.connections >= 1, `connections=${proxyA.seen.connections}`);
+    check('出口 B 收到过连接', proxyB.seen.connections >= 1, `connections=${proxyB.seen.connections}`);
+
+    // 出口 A 挂掉：请求仍应成功（冷却 + 换号）
+    proxyA.close();
+    await sleep(200);
+    const r3 = await ask().catch((err) => ({ error: err.message }));
+    check('一个出口挂掉后请求仍然成功', Boolean(r3?.choices?.[0]?.message), JSON.stringify(r3).slice(0, 100));
+
+    // 「网页改」的持久化路径：写 settings.json → 重启 → /healthz 反映
+    const settingsFile = path.join(dataDir, 'settings.json');
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({ DEEPSEEK_PROXY_POOL_SOURCES: '', PROXY_POOL_MAX: '7' }, null, 2),
+    );
+    service.child.kill();
+    await sleep(800);
+    const restarted = startProcess([path.join(root, 'src', 'index.mjs')], {
+      DATA_DIR: dataDir,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      LOG_LEVEL: 'info',
+      WARMUP: 'false',
+      ENGINE: 'direct',
+      DEEPSEEK_USER_TOKEN: '',
+      API_KEY: '',
+      DEEPSEEK_BASE_URL: upstreamUrl,
+      POW_BIN: path.join(root, 'bin', 'ds-pow'),
+      // 注意：**不传** DEEPSEEK_PROXY_POOL_SOURCES，靠 settings.json
+    });
+    try {
+      if (!(await waitFor(`${base}/healthz`))) {
+        check('重启后服务可用', false, restarted.log().slice(-300));
+      } else {
+        const h2 = await (await fetch(`${base}/healthz`)).json();
+        check('settings.json 里的池子配置生效（关闭池子）', h2.proxyPool === null, JSON.stringify(h2.proxyPool));
+        check('账号回落直连', (h2.accounts ?? []).every((a) => a.proxy === null), JSON.stringify((h2.accounts ?? []).map((a) => a.proxy)));
+      }
+    } finally {
+      restarted.child.kill();
+    }
+  } finally {
+    service.child.kill();
+    upstream.child.kill();
+    proxyA.close();
+    proxyB.close();
+    destroyProxyAgents();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 主流程
+ * ------------------------------------------------------------------ */
+
+console.log(`\n代理出口验证（Node ${process.version}，目标 ${targetUrl}）`);
+
+try {
+  if (!only || only === 'protocols') await verifyProtocols();
+  if (!only || only === 'failures') await verifyFailures();
+  if (!only || only === 'pool') await verifyPool();
+} catch (err) {
+  check('脚本异常', false, err.message);
+}
+
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${'='.repeat(60)}`);
+console.log(`检查项: ${results.length}  通过: ${results.length - failed.length}  失败: ${failed.length}`);
+if (failed.length) {
+  console.log('\n失败项：');
+  for (const f of failed) console.log(`  ✖ ${f.name} ${f.extra}`);
+}
+process.exit(failed.length ? 1 : 0);

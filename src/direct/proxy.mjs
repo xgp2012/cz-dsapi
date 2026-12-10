@@ -401,10 +401,17 @@ async function resolveIPv4(host) {
 export async function openPipe(proxy, target, timeoutMs = CONNECT_TIMEOUT_MS) {
   // 先连代理本身（https 代理在这一层就做 TLS），再按协议握手。
   // 整个握手共用一个超时：读写是异步的，没有全局兜底就可能永远挂着。
-  const socket =
-    proxy.kind === 'http' && proxy.protocol === 'https:'
-      ? await connectTls(proxy.host, proxy.port, timeoutMs)
-      : await connectTcp(proxy.host, proxy.port, timeoutMs);
+  let socket;
+  try {
+    socket =
+      proxy.kind === 'http' && proxy.protocol === 'https:'
+        ? await connectTls(proxy.host, proxy.port, timeoutMs)
+        : await connectTcp(proxy.host, proxy.port, timeoutMs);
+  } catch (err) {
+    // 连接阶段也要套上统一前缀：否则上层只能看到裸的 ECONNREFUSED，
+    // 用户看不出是"代理挂了"还是"上游挂了"。
+    throw new Error(`代理 ${proxy.label} 不可用：${err.message}`);
+  }
 
   const timer = setTimeout(() => {
     // destroy(err) 会让握手期间挂起的读取以这个错误结束，不会泄漏 socket
@@ -511,11 +518,26 @@ export function proxyAgentCount() {
  * 消息流量（和 §6.6 的账号探活同一个理由）。能连上并完成 TLS 握手，就说明
  * 「这个代理能到达目标」，足以决定要不要把它分给账号。
  */
+/**
+ * 探活一个代理：走完整的 openPipe（+ https 目标的 TLS 握手），但**不发 HTTP 请求**。
+ *
+ * 为什么不发请求：探活会跑在后台定时任务里，用 DeepSeek 的接口探活等于自己制造
+ * 消息流量（和 §6.6 的账号探活同一个理由）。能连上并完成 TLS 握手，就说明
+ * 「这个代理能到达目标」，足以决定要不要把它分给账号。
+ *
+ * `secure` 由目标 URL 的协议决定：**http 目标不做 TLS**（否则本地镜像 / 自建反代
+ * 永远探活失败，池子会把所有代理判死）。https 目标仍然完整握手。
+ */
 export async function probeProxy(proxy, target, timeoutMs = CONNECT_TIMEOUT_MS) {
   const startedAt = Date.now();
   let socket;
   try {
     socket = await openPipe(proxy, target, timeoutMs);
+    if (target.secure === false) {
+      // 明文目标：能建起隧道就说明代理可用
+      socket.destroy();
+      return { ok: true, ms: Date.now() - startedAt };
+    }
     await new Promise((resolve, reject) => {
       const secured = tls.connect({ socket, servername: target.host });
       const timer = setTimeout(() => {
@@ -578,7 +600,7 @@ export async function proxyFetch(proxy, url, init = {}) {
         reject(Object.assign(new Error('客户端已断开'), { name: 'AbortError', code: 'client_closed' }));
         return;
       }
-      reject(new Error(`经代理 ${proxy.label} 请求失败：${err.message}`));
+      reject(withProxyContext(proxy, err));
     });
 
     if (body) req.write(body);
@@ -616,7 +638,7 @@ function proxyFetchPlain(proxy, target, headers, body, init) {
         reject(Object.assign(new Error('客户端已断开'), { name: 'AbortError', code: 'client_closed' }));
         return;
       }
-      reject(new Error(`经代理 ${proxy.label} 请求失败：${err.message}`));
+      reject(withProxyContext(proxy, err));
     });
 
     if (body) req.write(body);
@@ -643,7 +665,7 @@ function proxyFetchPlainOverTunnel(proxy, target, headers, body, init) {
         });
         req.on('response', (res) => resolve(adaptResponse(res)));
         req.on('error', (err) =>
-          reject(new Error(`经代理 ${proxy.label} 请求失败：${err.message}`)),
+          reject(withProxyContext(proxy, err)),
         );
         if (body) req.write(body);
         req.end();
@@ -655,6 +677,21 @@ function proxyFetchPlainOverTunnel(proxy, target, headers, body, init) {
 function hasHeader(headers, name) {
   const lower = name.toLowerCase();
   return Object.keys(headers).some((key) => key.toLowerCase() === lower);
+}
+
+/**
+ * 给代理相关的错误加统一前缀，但**不重复包装**。
+ *
+ * `openPipe` 抛出的错误已经是「代理 X 不可用：…」了；再套一层会变成
+ * 「经代理 X 请求失败：代理 X 不可用：…」，日志里又长又难读，
+ * 而且用户第一眼看到的是"请求失败"，会误以为是上游的问题。
+ */
+function withProxyContext(proxy, err) {
+  const message = String(err?.message || err);
+  if (message.startsWith('代理 ') || message.startsWith('经代理 ')) {
+    return err instanceof Error ? err : new Error(message);
+  }
+  return new Error(`经代理 ${proxy.label} 请求失败：${message}`);
 }
 
 function adaptResponse(res) {
