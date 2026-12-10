@@ -254,7 +254,11 @@ function connectTcp(host, port, timeoutMs) {
 /** https 代理：到代理这一段先做 TLS */
 function connectTls(host, port, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const socket = tls.connect({ host, port, servername: host });
+    const options = { host, port };
+    // 给 IP 设 SNI 会被 Node 拒绝（RFC 6066 不允许），并打弃用警告。
+    // 只有域名才需要 servername；用 IP 连代理时证书校验照样按 IP 的 SAN 走。
+    if (!net.isIP(host)) options.servername = host;
+    const socket = tls.connect(options);
     const timer = setTimeout(() => {
       socket.destroy();
       reject(new Error(`连接代理超时（${timeoutMs}ms）`));

@@ -18,8 +18,10 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 
 import { destroyProxyAgents, maskProxy, parseProxy, proxyFetch } from '../src/direct/proxy.mjs';
 import {
@@ -38,6 +40,24 @@ const targetUrl = (() => {
   const i = process.argv.indexOf('--target');
   if (i > -1) return process.argv[i + 1];
   return (process.env.DEEPSEEK_BASE_URL || 'https://chat.deepseek.com').replace(/\/+$/, '');
+})();
+
+/**
+ * `https://` 代理需要「到代理这一段」的证书可信。本地没有可信 CA，
+ * 所以这里用**自签 CA** 的方式验证：调用方用 openssl 生成 CA + 证书，
+ * 脚本带着 `NODE_EXTRA_CA_CERTS` 重新执行自己（这是 Node 支持的、唯一干净的注入方式）。
+ *
+ *   node scripts/verify-proxy.mjs --tls-proxy-ca ca.pem --tls-proxy-cert srv.pem --tls-proxy-key srv.key
+ */
+const tlsProxyArgs = (() => {
+  const get = (flag) => {
+    const i = process.argv.indexOf(flag);
+    return i > -1 ? process.argv[i + 1] : null;
+  };
+  const ca = get('--tls-proxy-ca');
+  const cert = get('--tls-proxy-cert');
+  const key = get('--tls-proxy-key');
+  return ca && cert && key ? { ca, cert, key } : null;
 })();
 
 const results = [];
@@ -85,22 +105,37 @@ async function verifyProtocols() {
     }
   }
 
-  // https 代理：需要「到代理这一段」的证书可信。本地自签证书客户端会（也应该）拒绝，
-  // 所以这里不伪造，只说明清楚 —— 真实的 https 代理请用 --https-proxy 指定。
+  // https 代理：需要「到代理这一段」的证书可信。本地没有可信 CA，所以要么用
+  // `--tls-proxy-*` 自签（脚本会带 NODE_EXTRA_CA_CERTS 重新执行自己），
+  // 要么用 `--https-proxy` 指向自己的真实 https 代理。
   const httpsProxy = process.argv.indexOf('--https-proxy');
   if (httpsProxy > -1) {
     const raw = process.argv[httpsProxy + 1];
     try {
       const res = await proxyFetch(parseProxy(raw), url, { method: 'GET' });
-      check('https 代理：隧道 + TLS 到真实上游', res.status < 500, `HTTP ${res.status}`);
+      check('https 代理（外部指定）：隧道 + TLS 到真实上游', res.status < 500, `HTTP ${res.status}`);
       await res.text().catch(() => '');
     } catch (err) {
-      check('https 代理：隧道 + TLS 到真实上游', false, err.message);
+      check('https 代理（外部指定）：隧道 + TLS 到真实上游', false, err.message);
+    }
+  } else if (tlsProxyArgs) {
+    const tlsProxy = await startTlsConnectProxy(tlsProxyArgs);
+    try {
+      const res = await proxyFetch(parseProxy(`https://127.0.0.1:${tlsProxy.port}`), url, { method: 'GET' });
+      check('https 代理（自签 CA）：隧道 + TLS 到真实上游', res.status < 500, `HTTP ${res.status}`);
+      await res.text().catch(() => '');
+      const upstreamUrl = new URL(url);
+      const expected = `${upstreamUrl.hostname}:${upstreamUrl.port || 443}`;
+      check('https 代理：CONNECT 请求行正确', tlsProxy.seen.url === expected, `${tlsProxy.seen.url} vs ${expected}`);
+    } catch (err) {
+      check('https 代理（自签 CA）：隧道 + TLS 到真实上游', false, err.message);
+    } finally {
+      tlsProxy.close();
     }
   } else {
     console.log(
       '  \x1b[33m·\x1b[0m https:// 代理跳过：本地没有可信证书（自签会被正确拒绝）。' +
-        '要验证请用 --https-proxy https://user:pass@host:port',
+        '用 --tls-proxy-ca/cert/key 自签验证，或 --https-proxy https://user:pass@host:port 指向真实 https 代理',
     );
   }
 
@@ -330,8 +365,56 @@ async function verifyPool() {
 }
 
 /* ------------------------------------------------------------------ *
+ * https:// 代理：用自签 CA 起一个真的 TLS CONNECT 代理
+ * ------------------------------------------------------------------ */
+
+async function startTlsConnectProxy({ cert, key }) {
+  const seen = { connections: 0, method: null, url: null };
+  const server = tls.createServer(
+    { cert: fs.readFileSync(cert), key: fs.readFileSync(key) },
+    (socket) => {
+      seen.connections += 1;
+      let buf = '';
+      const onData = (chunk) => {
+        buf += chunk.toString('latin1');
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        socket.off('data', onData);
+        const [method, url] = buf.slice(0, end).split('\r\n')[0].split(' ');
+        seen.method = method;
+        seen.url = url;
+        const [host, portText] = url.split(':');
+        const upstream = net.connect({ host, port: Number(portText || 443) });
+        upstream.once('connect', () => {
+          socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          socket.pipe(upstream);
+          upstream.pipe(socket);
+        });
+        upstream.once('error', () => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
+      };
+      socket.on('data', onData);
+    },
+  );
+  const port = await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+  });
+  return { port, seen, close: () => server.close() };
+}
+
+/* ------------------------------------------------------------------ *
  * 主流程
  * ------------------------------------------------------------------ */
+
+// 自签 CA 的信任只能通过启动参数注入（NODE_EXTRA_CA_CERTS 必须在进程启动时生效），
+// 所以这里带 env 重新执行自己一次 —— 比在生产代码里开一个"跳过校验"的开关干净得多。
+if (tlsProxyArgs && process.env.NODE_EXTRA_CA_CERTS !== tlsProxyArgs.ca) {
+  const { spawnSync } = await import('node:child_process');
+  const child = spawnSync(process.execPath, [import.meta.filename, ...process.argv.slice(2)], {
+    stdio: 'inherit',
+    env: { ...process.env, NODE_EXTRA_CA_CERTS: tlsProxyArgs.ca },
+  });
+  process.exit(child.status ?? 1);
+}
 
 console.log(`\n代理出口验证（Node ${process.version}，目标 ${targetUrl}）`);
 
