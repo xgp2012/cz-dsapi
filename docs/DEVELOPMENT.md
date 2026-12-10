@@ -542,6 +542,11 @@ sequenceDiagram
 >    既浪费请求，`file id → 账号` 的归属也一直变，缓存永远命中不了。
 > 3. **缓存 key 是 `${account.index}:${hash}`**。同一个文件在不同账号下是两个
 >    互不相通的 file id，只按 hash 做 key 会把 A 的 id 拿去 B 用。
+> 4. **钉号走 `pool.acquire()`，不要直接拿 `accounts[i]`**。`acquire()` 的记账语义
+>    与 `pick()` 一致（`requests` / `lastUsedAt` / `inflight`），只是不检查冷却、
+>    不动游标 —— 调用方已经确认过这个号可用且必须用它。直接取对象会让控制台的
+>    「请求数 / 最近使用」漏掉这类请求，`finally` 里的 `release()` 也配不上对
+>    （以前靠 `Math.max(0, …)` 兜底才没把 inflight 减成负数）。
 >
 > 回归用例 `test/attachment-affinity.test.mjs` 用 2 个号 + 假上游验证
 > 「上传方和发请求方必须是同一个号」。
@@ -1308,17 +1313,20 @@ ApiError(status, message, {type, code, param})
 
 | 指标 | 原始 | 现在 |
 |---|---|---|
-| 首屏传输（已配置 token，落在「概览」） | 480.1 KB | **120.7 KB** |
-| 首屏传输（首次运行，跳「账号」页） | 480.1 KB | **139.4 KB** |
+| 首屏传输（已配置 token，落在「概览」） | 480.1 KB | **124.1 KB** |
+| 首屏传输（首次运行，跳「账号」页） | 480.1 KB | **144.4 KB** |
 | 主 chunk（JS） | 592.2 KB | 353.9 KB（gzip 107.3 KB） |
-| 图标字体 | 348.5 KB | 5.7 KB（gzip 3.3 KB） |
+| 图标字体 | 348.5 KB | 5.9 KB（gzip 3.3 KB） |
 
 > **首屏传输要分两种场景看**，别只记一个数：
-> 已配置 token 时落在「概览」，不需要任何表单控件 → 120.7 KB；
+> 已配置 token 时落在「概览」，不需要任何表单控件 → 124.1 KB（8 个请求）；
 > 首次运行（没有 token）会被引导到「账号」页，那个页面要输入 token，
-> 于是必须下载表单 chunk → 139.4 KB。
-> 也就是说这套拆分让**日常使用**省 15 KB，代价是**首次配置**那次多 1.4 KB
-> （多一个请求的头开销）。首次配置只发生一次，所以这个交换是划算的。
+> 于是必须多下载 ui-form chunk（16.3 KB）和账号页 chunk（3.9 KB）→ 144.4 KB（11 个请求）。
+> 也就是说这套拆分让**日常使用**省约 20 KB，代价是**首次配置**那次多下约 20 KB。
+> 首次配置只发生一次，所以这个交换是划算的。
+>
+> 这两个数字是 `npm run admin:measure` 在真实浏览器里量的网络字节（Resource Timing），
+> 2026-12 实测。它们会随 chunk 内容漂移 —— 改了前端就重跑一次，别让文档里的数字变成传说。
 
 五条约束：
 
@@ -1509,6 +1517,18 @@ go test ./... && go test -bench=. -benchmem
 > 因此 `cmd` / PowerShell / bash 下跑的都是同一批文件，不会再出现"0 个用例静默通过"的假绿（原 T1 已修复）。
 > 透传参数：`npm test -- --test-name-pattern="DSML"`。
 
+> **CI 也跑 `npm test`**（`.github/workflows/docker.yml` 的 `test` job，与 `build` 并行，原 T21 已修复）：
+> 它会先 `npm ci` + `npm run pow:build` 再跑测试 —— **`bin/ds-pow` 不能省**，
+> `attachment-affinity` / `direct-failover` / `pow-cache` 用的是真求解器，缺了是红不是 skip；
+> 反过来 **Chromium 不用装**，浏览器用例会走 `requireBrowser()` 自动 skip。
+> 本地可以这样复现 CI 的行为（不装 Chromium 的机器）：
+>
+> ```bash
+> CHROMIUM_EXECUTABLE=/nonexistent npm test    # 期望 354 pass / 0 fail / 24 skipped
+> ```
+>
+> 所以「CI 绿」等于「轻量组全绿 + 浏览器组被跳过」，浏览器侧的回归仍然只能在本机跑。
+
 **交付物的验证命令**（不属于 `npm test`，按需运行）：
 
 ```bash
@@ -1546,7 +1566,7 @@ npm run admin:verify:key            # 单独验证「需要 API Key」弹窗（�
 |---|---|---|
 | `go test ./...` | 通过 | PoW 哈希/求解全部通过 |
 | `npm run pow:build` | 生成 `bin/ds-pow`（Windows：`bin/ds-pow.exe`） | 与测试向量一致 |
-| `npm test` | **353 tests / 353 pass / 0 fail / 0 skipped**（轻量组）+ 浏览器组单独 **19 / 19 pass** | 合计 372。浏览器组需要本机有 Playwright 的 Chromium，缺失时自动 skip；两组由 `scripts/test.mjs` 分批跑（见 §14.1） |
+| `npm test` | **359 tests / 359 pass / 0 fail / 0 skipped**（轻量组）+ 浏览器组单独 **19 / 19 pass** | 合计 378。浏览器组需要本机有 Playwright 的 Chromium，缺失时自动 skip（此时轻量组 **354 pass / 0 fail / 5 skipped**，浏览器组 19 skipped）；两组由 `scripts/test.mjs` 分批跑（见 §14.1） |
 
 > 数字会随改动增长，别把它当基线卡死。真正的判据是 **0 fail / 0 skipped**；
 > 如果 `npm test` 报的数字明显少于上表，先确认是不是浏览器组被 skip 了。
@@ -1573,8 +1593,10 @@ npm run admin:verify:key            # 单独验证「需要 API Key」弹窗（�
 
 > **不要**为了"全绿"去改 `SPECIAL_TOKENS_HEADER` 或 `DEFAULT_RESERVE` / `DEFAULT_MIN_DIALOG_CHARS` —— 那会直接改变线上行为。
 >
-> 遗留隐患：协议块（约 4762）+ reserve（1024）+ note（525）意味着 `MAX_PROMPT_CHARS < ~6312` 时
-> `planOverflow` 对**任何**输入都必然 413。目前没有守卫，改提示词时请留意这个隐性下界。
+> 隐性下界（已加守卫）：协议块（约 4762）+ reserve（1024）+ note（525）意味着 `MAX_PROMPT_CHARS < ~6300` 时
+> `planOverflow` 对**任何**输入都必然 413。这个值现在由 `prompt/overflow.mjs#minimumPromptChars()`
+> 派生（跟着提示词长度走，不再写死；当前返回 **6302**），`index.mjs` 启动时低于它就打 warn；
+> `test/overflow.test.mjs` 用「下界 -1 必 413 / 下界 +3000 能拆分」两条锁住它。
 
 ### 14.4 安全加固（本轮新增）
 
@@ -2027,7 +2049,7 @@ curl -s -H "Authorization: Bearer <token>" \
 | # | 问题 | 影响 | 建议 |
 |---|---|---|---|
 | ~~T1~~ | ~~`npm test` 的 glob 在 Windows 下不展开 → 0 用例静默通过~~ | **已修复**：改由 `scripts/test.mjs` 展开文件列表 | 见 §14.2 |
-| ~~T2~~ | ~~多个用例在干净环境下必红；Windows 另有 2 个 `ENOENT`~~ | **已修复**：`resolveExecutable` + `build-pow` 产出 `.exe`；3 条断言漂移已按"改测试语义"或"改实现"分别对齐（其中 `/v1/models` 是真 bug） | 见 §14.3；剩余隐患是 `MAX_PROMPT_CHARS` 的隐性下界（~6312）无守卫 |
+| ~~T2~~ | ~~多个用例在干净环境下必红；Windows 另有 2 个 `ENOENT`~~ | **已修复**：`resolveExecutable` + `build-pow` 产出 `.exe`；3 条断言漂移已按"改测试语义"或"改实现"分别对齐（其中 `/v1/models` 是真 bug）。残留的隐性下界也补上了守卫：`prompt/overflow.mjs#minimumPromptChars()` 派生下界，`index.mjs` 启动时低于就 warn | 见 §14.3、§16.5 |
 | ~~T3~~ | ~~`.env.example` 写 `ENGINE=browser`，实现默认 `direct`~~ | **已修复**：样例改成 `ENGINE=direct`，与 `config.mjs` / `engine.mjs` 一致 | — |
 | ~~T13~~ | ~~`browser/env.mjs#resolveChromiumExecutable` 写死 Linux 路径 `chrome-linux/chrome` + `~/.cache/ms-playwright`，Windows/macOS 上永远返回 `undefined`~~ | **已修复**：按平台选缓存根目录，并兼容 `chrome-linux64/` 与 `chrome-win64/` 两种新目录布局。此前在 Windows 上只能手动设 `CHROMIUM_EXECUTABLE` 才能跑 browser 引擎 | 该函数返回 `undefined` 时 Playwright 会回退到自己的默认路径，所以不设变量时**不一定报错**，排障时先看这里 |
 | T4 | 无 TypeScript / 无 schema，引擎契约靠约定 | 重构易踩空（`typeof web.uploadAttachments === 'function'` 这类分支散落） | 至少加 JSDoc typedef（`Engine`），或加 `tsc --checkJs` |
@@ -2037,7 +2059,7 @@ curl -s -H "Authorization: Bearer <token>" \
 | T8 | `admin` 的 token 校验用 `createEngine()` 真起引擎（可能拉起整只 Chromium） | 点一次"校验"可能启动浏览器 | 已有 `verifying` 串行限制；可复用主引擎的 `checkLogin` |
 | ~~T9~~ | ~~没有任何限流/防暴力破解（除了号池冷却）~~ | **已修复**：新增 `src/rate-limit.mjs` 的 IP 级令牌桶（默认 60/min 突发 + 1/s 补充），只对消耗上游额度的路径生效；`TRUST_PROXY` 默认关闭，不信任客户端伪造的 `X-Forwarded-For`；`maxBuckets` 上限防伪造 IP 撑爆内存。同轮还修了 SSRF（`src/net-guard.mjs`）与提示词段落注入（`src/prompt/sandbox.mjs`） | 见 §14.4 |
 | T10 | `browser` 引擎没有多账号 | 限流窗口一到就 429 | 可复用 `AccountPool`，轮换 token 后重建 context |
-| T11 | `cz-dsapi.zip`（约 20MB）躺在仓库根目录 | 克隆变慢 | 移出仓库或用 Releases |
+| ~~T11~~ | ~~`cz-dsapi.zip`（约 20MB）躺在仓库根目录~~ | **已修复**：从索引移除（`git rm --cached`）并写进 `.gitignore`（含 `cz-dsapi-optimized.zip`），本地文件保留。**注意**：blob 仍在历史里，克隆体积不会因此变小 —— 真要瘦历史得 `git filter-repo` 后强推，那会重写所有人的本地分支 | 见 §16.10 |
 | T12 | PoW 的 NEON 汇编只在 arm64；其他平台走纯 Go | 无功能问题，但性能数字要注明平台 | 文档已注明。另：`POW_WORKERS` 原先到不了子进程（死配置），已在 §14.4 修好；多并发 solve 仍会各起 `NumCPU` 个 goroutine 互相抢核，改成共享原子计数器取块能再改善（未做） |
 | T14 | CI 只构建 `linux/amd64`，arm64（Apple Silicon / 部分 NAS）拉不到镜像 | 用 `--platform linux/amd64` 走模拟能跑，但慢 | 需要时给 `docker.yml` 加 `platforms: linux/amd64,linux/arm64` + `setup-qemu-action`，构建时间约翻倍 |
 | T15 | 镜像里的 Chromium 是固定 revision，与 `package.json` 的 playwright 版本绑死 | 升级 playwright 忘记重建镜像 → 运行时报"Executable doesn't exist" | CI 已经是 push 即重建，正常流程不会漏；手动改基镜像时注意 `playwright install` 用的是 `node_modules` 里那个版本 |
@@ -2046,7 +2068,7 @@ curl -s -H "Authorization: Bearer <token>" \
 | T18 | 探活只覆盖**直连引擎**；browser 引擎单 token、无号池，`supported()` 直接返回 false | browser 引擎下 token 失效仍然只能人工重启 | 要先给 browser 引擎做多账号（T10），探活才有意义；两者应该一起做 |
 | T19 | 配置项改动后**必须重启**才生效，没有热重载 | 改并发、超时这类「其实可以热切」的项也要中断正在进行的对话 | 大部分配置在请求路径上是读取即用，做热重载可行但要逐项确认哪些真的安全；`restartKeys` 已经标出「必须重启」的子集，可作为切入点 |
 | T20 | `settings.json` 与 `.env` 并存，同一个键可能出现在两处 | 排查「为什么是这个值」时容易看错文件 | 优先级已在 §14.8 写明（网页 > 环境变量 > .env > 默认），且 `GET /admin/api/config` 的 `values` 直接给出生效值；长期看可以去掉 `.env` 这一层 |
-| T21 | CI 只做镜像构建，**不跑测试**（`docker.yml` 明确不跑） | 破坏性改动只要能让镜像构建成功就会被合并 | 加一个 `npm test` 的 job 即可（十几行），但浏览器组需要先处理 Chromium 安装；建议先只跑轻量组 |
+| ~~T21~~ | ~~CI 只做镜像构建，**不跑测试**（`docker.yml` 明确不跑）~~ | **已修复**：`docker.yml` 新增 `test` job（checkout → setup-node 22 → setup-go 1.23 → `npm ci` → `npm run pow:build` → `npm test`）。**必须编 `bin/ds-pow`**：`attachment-affinity` / `direct-failover` / `pow-cache` 用的是真求解器，缺了就红而不是 skip；Chromium 不用装，浏览器用例会自动 skip（本地已验证：无 Chromium 时 354 pass / 0 fail / 24 skipped） | 见 §14.2 |
 | T22 | `driver.test.mjs` 用 400ms / 2500ms 这类极短超时验超时逻辑 | 机器负载高时偶发 1 例失败，容易误判成回归 | 已写入 §14.3 的「重跑一次判定偶发」；彻底解法是把超时改成可注入的假时钟，但改动面较大 |
 
 ### 15.1 与上游仓库的关系（`xingling66666/fuckds`，已归档）
@@ -2152,8 +2174,8 @@ git log --format='%h|%s' upstream/master | ForEach-Object { ... git show --numst
 
 ### 16.5 调整提示词 / 工具协议
 
-- 只改措辞 → `src/prompt/special.mjs`（注意 **4749 字符**预算：协议块 + reserve + note 合计约 6312，
-  这是 `MAX_PROMPT_CHARS` 的隐性下界，见 §14.3）；
+- 只改措辞 → `src/prompt/special.mjs`（注意 **4749 字符**预算：协议块 + reserve + note 合计约 6300，
+  这是 `MAX_PROMPT_CHARS` 的隐性下界，由 `minimumPromptChars()` 派生，见 §14.3）；
 - 改协议（比如要求 JSON 输出）→ 同时改 `dsml.mjs` 解析、`tool-text.mjs` 剔除、`build.mjs` 历史渲染、`test/prompt.test.mjs`；
 - **绝对不要**把工具调用语法写进历史段（不变量 I2）。
 

@@ -97,8 +97,8 @@ npm run down      # 停止
 > 开发前端时用 `npm run admin:dev`（Vite 会热更新并把 /admin/api、/v1 代理到 8787）。
 >
 > 前端做了体积优化：首屏只下载「概览」页 + 按需加载的 mdui 组件，图标用子集字体，
-> 静态资源走 gzip。实测首次打开传输 **120.7 KB**（未优化是 480 KB）；
-> 首次配置阶段会落在「账号」页、多下载一个表单 chunk，约 139 KB。
+> 静态资源走 gzip。实测首次打开传输 **124.1 KB**（未优化是 397.8 KB）；
+> 首次配置阶段会落在「账号」页、多下载一个表单 chunk，约 144.4 KB。
 > 改了 `web/` 之后跑 `npm run check:frontend && npm run admin:build`，
 > 细节见 [docs/DEVELOPMENT.md §12.2](docs/DEVELOPMENT.md)。
 
