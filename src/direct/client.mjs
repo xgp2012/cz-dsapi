@@ -144,9 +144,10 @@ export class DirectEngine {
      */
     this.proxyPool = null;
     const poolConfig = config.direct.proxyPool;
-    if (poolConfig?.sources?.length) {
+    if (poolConfig?.sources?.length || poolConfig?.inline?.length) {
       this.proxyPool = new ProxyPool({
         sources: poolConfig.sources,
+        inline: poolConfig.inline,
         probe: (proxy) => probeProxy(proxy, this.#upstreamTarget()),
         logger: logger.child('proxy-pool'),
         refreshMs: poolConfig.refreshMs,

@@ -159,6 +159,33 @@ test('mergeProxyEdits：行数不足时按直连补齐（不会越界）', () =>
   assert.deepEqual(merged, ['http://10.0.0.1:8080', '']);
 });
 
+test('config：DEEPSEEK_PROXY_POOL_LIST 按行解析（Docker 里靠它，不用挂文件）', () => {
+  const dir = tmpDir();
+  const config = loadConfig({
+    DATA_DIR: dir,
+    DEEPSEEK_PROXY_POOL_LIST: 'socks5://a:1080\n\n  http://b:8080  \r\n# 注释不是合法代理，但这里只做切行\n',
+  });
+  assert.deepEqual(config.direct.proxyPool.inline, [
+    'socks5://a:1080',
+    'http://b:8080',
+    '# 注释不是合法代理，但这里只做切行',
+  ]);
+});
+
+test('config：settings.json 里的多行列表（网页保存的）能读回来', () => {
+  const dir = tmpDir();
+  const settingsFile = path.join(dir, 'settings.json');
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({ DEEPSEEK_PROXY_POOL_LIST: 'socks5://10.0.0.1:1080\nhttp://10.0.0.2:8080' }),
+    'utf8',
+  );
+
+  const config = loadConfig({ DATA_DIR: dir });
+  assert.deepEqual(config.direct.proxyPool.inline, ['socks5://10.0.0.1:1080', 'http://10.0.0.2:8080']);
+  assert.deepEqual(config.direct.proxyPool.sources, []);
+});
+
 test('config：代理优先级 = auth.json > DEEPSEEK_PROXIES > DEEPSEEK_PROXY', () => {
   const dir = tmpDir();
   const authFile = path.join(dir, 'auth.json');

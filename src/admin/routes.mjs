@@ -118,6 +118,15 @@ export const ENV_SCHEMA = [
     type: 'text',
     help: '逗号分隔的 URL 或本地文件路径（每行一个代理）。留空 = 不用池子；不内置公共免费列表',
   },
+  {
+    key: 'DEEPSEEK_PROXY_POOL_LIST',
+    group: '号池与限流',
+    label: '代理池：直接粘贴列表',
+    type: 'text',
+    multiline: true,
+    placeholder: 'socks5://user:pass@10.0.0.1:1080\nhttp://10.0.0.2:8080',
+    help: '每行一个（支持 http/https/socks4/4a/5/5h）。与「代理池来源」合并使用；Docker 里就用这个，不需要挂载文件',
+  },
   { key: 'PROXY_POOL_REFRESH_MS', group: '号池与限流', label: '代理池刷新间隔（毫秒）', type: 'number', min: 60000, help: '下限 1 分钟' },
   { key: 'PROXY_POOL_MAX', group: '号池与限流', label: '代理池候选上限', type: 'number', min: 1, help: '每次最多取多少个候选去探活' },
   { key: 'PROXY_POOL_PROBE_CONCURRENCY', group: '号池与限流', label: '代理探活并发', type: 'number', min: 1, help: '同时探活几个；太大会打满本机连接数' },
@@ -811,6 +820,15 @@ export function createAdminHandler({ config, logger, web, server }) {
       }
       return value;
     }
+    // 多行字段（multiline，例如「每行一个代理」）允许换行；
+    // 其余字段仍然禁止 —— 换行会把 settings.json 的单行值搞坏，
+    // 也会让 `.env` 风格的使用者写出半个配置。
+    if (item.multiline) {
+      if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value)) {
+        throw new ApiError(400, `${item.key} 含非法控制字符`);
+      }
+      return value;
+    }
     if (/[\r\n]/.test(value)) throw new ApiError(400, `${item.key} 不能包含换行`);
     return value;
   }
@@ -857,6 +875,7 @@ export function createAdminHandler({ config, logger, web, server }) {
       ACCOUNT_PROBE_INTERVAL_MS: b(config.runtime.accountProbeIntervalMs ?? 0),
       POW_WORKERS: b(config.direct.powWorkers),
       DEEPSEEK_PROXY_POOL_SOURCES: (config.direct.proxyPool?.sources ?? []).join(','),
+      DEEPSEEK_PROXY_POOL_LIST: (config.direct.proxyPool?.inline ?? []).join('\n'),
       PROXY_POOL_REFRESH_MS: b(config.direct.proxyPool?.refreshMs),
       PROXY_POOL_MAX: b(config.direct.proxyPool?.maxSize),
       PROXY_POOL_PROBE_CONCURRENCY: b(config.direct.proxyPool?.probeConcurrency),

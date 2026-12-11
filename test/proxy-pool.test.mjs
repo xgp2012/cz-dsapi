@@ -21,6 +21,42 @@ const quietLogger = () => {
   return { lines, log: { info: push('info'), warn: push('warn'), debug: push('debug') } };
 };
 
+test('inline：直接粘贴的列表也能用（容器里不需要挂文件）', async () => {
+  const { log } = quietLogger();
+  const pool = new ProxyPool({
+    inline: ['socks5://10.0.0.1:1080', 'http://10.0.0.2:8080'],
+    logger: log,
+    probe: async () => ({ ok: true, ms: 1 }),
+  });
+
+  assert.equal(pool.enabled, true, '只有 inline 也算启用');
+  await pool.refresh();
+  assert.equal(pool.healthy.length, 2);
+  assert.equal(pool.status().inline, 2);
+
+  // 挑哪个由「负载最低 + label 排序」决定（确定性），这里只验：能挑到、且粘住
+  const first = pool.assign(0);
+  assert.ok(['10.0.0.1', '10.0.0.2'].includes(first.host), String(first.host));
+  assert.equal(pool.assign(0).host, first.host, '第二次分配必须还是它');
+});
+
+test('inline：与来源合并，来源全挂时 inline 仍然可用', async () => {
+  const { log } = quietLogger();
+  const pool = new ProxyPool({
+    sources: ['http://down.example/list.txt'],
+    inline: ['socks5://10.0.0.9:1080'],
+    logger: log,
+    fetchImpl: async () => {
+      throw new Error('ECONNREFUSED');
+    },
+    probe: async () => ({ ok: true, ms: 1 }),
+  });
+
+  await pool.refresh();
+  assert.deepEqual(pool.healthy.map((p) => p.host), ['10.0.0.9'], '来源挂了不该拖累粘贴进来的那批');
+  assert.match(pool.lastError, /ECONNREFUSED/);
+});
+
 test('parseProxyList：认识常见列表格式，跳过垃圾行', () => {
   const text = [
     '# 注释行',

@@ -61,6 +61,7 @@ export class ProxyPool {
    */
   constructor({
     sources = [],
+    inline = [],
     probe,
     logger,
     refreshMs = 15 * 60_000,
@@ -70,6 +71,8 @@ export class ProxyPool {
     onRefresh = null,
   }) {
     this.sources = sources.filter(Boolean);
+    /** 直接粘贴的代理（每行一个）：容器里不需要挂载文件，也不用改 compose */
+    this.inline = inline.filter(Boolean);
     this.probe = probe;
     this.log = logger;
     this.refreshMs = Math.max(60_000, Number(refreshMs) || 15 * 60_000);
@@ -94,7 +97,7 @@ export class ProxyPool {
   }
 
   get enabled() {
-    return this.sources.length > 0;
+    return this.sources.length > 0 || this.inline.length > 0;
   }
 
   /** 拉列表 → 去重 → 限量 → 探活 → 更新 healthy */
@@ -107,6 +110,9 @@ export class ProxyPool {
       const startedAt = Date.now();
       const candidates = [];
       const errors = [];
+
+      // 先放"直接粘贴"的那批：它们不需要网络，来源挂了也照样能用
+      candidates.push(...parseProxyList(this.inline.join('\n')));
 
       for (const source of this.sources) {
         try {
@@ -255,6 +261,7 @@ export class ProxyPool {
     return {
       enabled: this.enabled,
       sources: this.sources.length,
+      inline: this.inline.length,
       candidates: this.candidates,
       healthy: this.healthy.length,
       cooling: [...this.cooldowns.values()].filter((until) => until > now).length,

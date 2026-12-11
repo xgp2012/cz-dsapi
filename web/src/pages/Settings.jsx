@@ -46,7 +46,7 @@ export default function Settings() {
 
   /**
    * 按后端 schema 里的 group 字段分组渲染。
-   * 56 项平铺成一列太难找，分组后每组之间还有小标题。
+   * 57 项平铺成一列太难找，分组后每组之间还有小标题。
    * 组顺序按 schema 里首次出现的顺序（也就是后端的排列顺序），不另立一套。
    */
   const groups = useMemo(() => {
@@ -268,6 +268,21 @@ function SettingControl({ item, value, onChange }) {
         <Toggle checked={value === 'true'} onChange={(checked) => onChange(checked ? 'true' : 'false')} />
         <span className="field-note">{value === 'true' ? '开启' : '关闭'}</span>
       </div>
+    );
+  }
+
+  // 多行字段（例如"每行一个代理"）：用带 rows 的 textarea。
+  // 这是 Docker 里"直接粘贴列表"的唯一入口 —— 容器里没有方便挂载的文件，
+  // 也不该为了贴一份列表去改 compose。
+  if (item.multiline) {
+    return (
+      <TextField
+        value={value}
+        onChange={onChange}
+        rows={4}
+        autosize
+        placeholder={item.placeholder || '每行一个'}
+      />
     );
   }
 

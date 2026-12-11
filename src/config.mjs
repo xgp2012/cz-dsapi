@@ -215,6 +215,17 @@ export function loadConfig(rawEnv = process.env) {
           .split(/[\s,]+/)
           .map((s) => s.trim())
           .filter(Boolean),
+        /**
+         * 直接粘贴的代理列表（每行一个）。
+         *
+         * 为什么需要它：容器里挂一个列表文件是额外负担，而"为了贴几行代理去改 compose"
+         * 又违背「配置全部网页化」。这条让 Docker 用户只在控制台「设置」页粘贴即可 ——
+         * 值存进 data/settings.json，跟着数据卷持久化。
+         */
+        inline: String(env.DEEPSEEK_PROXY_POOL_LIST || '')
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean),
         refreshMs: int(env.PROXY_POOL_REFRESH_MS, 15 * 60_000),
         maxSize: int(env.PROXY_POOL_MAX, 50),
         probeConcurrency: int(env.PROXY_POOL_PROBE_CONCURRENCY, 6),
