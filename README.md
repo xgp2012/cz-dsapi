@@ -442,12 +442,13 @@ DEEPSEEK_PROXIES='socks5://u:p@10.0.0.1:1080,http://10.0.0.2:8080'
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DEEPSEEK_PROXY_POOL_SOURCES` | 空 | 逗号分隔的 URL 或本地文件路径（文件里每行一个代理）；留空 = 不用池子 |
+| `DEEPSEEK_PROXY_POOL_SOURCES` | 空 | 逗号分隔的 URL 或本地文件路径（文件里每行一个代理） |
+| `DEEPSEEK_PROXY_POOL_LIST` | 空 | **直接粘贴的列表**（每行一个，设置页是多行框）；与上面的来源合并 |
 | `PROXY_POOL_REFRESH_MS` | `900000` | 刷新间隔（下限 `60000`） |
 | `PROXY_POOL_MAX` | `50` | 每次最多取多少候选 |
 | `PROXY_POOL_PROBE_CONCURRENCY` | `6` | 探活并发 |
 
-这四项也能在控制台「设置」页改。
+这五项也能在控制台「设置」页改。**Docker 部署直接用「直接粘贴列表」那一项**：不用挂文件、不用改 compose，粘贴 → 保存 → 点「重启」即可（值存进数据卷里的 `settings.json`）。
 
 - 只补空缺：上面手工配的出口**永远优先**，池子不覆盖；
 - 分配**粘性**：第一次分到哪个出口就记住它，刷新（顺序变化、新增代理）不会换；只有该出口消失或冷却时才重挑 —— 出口 IP 频繁变化本身就是风控特征；
@@ -642,7 +643,7 @@ npm run verify:proxy -- --https-proxy https://user:pass@host:port   # 用真实 
 | `POST /admin/api/accounts` | 保存 token（`{tokens, mode: append\|replace}`） |
 | `POST /admin/api/accounts/verify` | 逐条校验登录态（会真的发一条最短消息） |
 | `POST /admin/api/accounts/remove` | 删除已保存 token（`{index}`，1 起） |
-| `GET /admin/api/config` · `PUT /admin/api/config` | 读 / 写 `data/settings.json`（56 项，重启后生效） |
+| `GET /admin/api/config` · `PUT /admin/api/config` | 读 / 写 `data/settings.json`（57 项，重启后生效） |
 | `GET /admin/api/logs?lines=300` | 读 `data/server.log` 尾部 |
 | `POST /admin/api/restart` | 重启服务（源码 / 打包 / 容器三种形态各有对应路径） |
 
@@ -691,7 +692,7 @@ npm run verify:proxy -- --https-proxy https://user:pass@host:port   # 用真实 
 | `ACCOUNT_PROBE_INTERVAL_MS` | `600000` | 后台探活间隔：复检一个停用/冷却中的账号，通过就自动恢复；`0` 关闭（最小 60000） |
 | `IDLE_SHUTDOWN_MS` | `900000` | 浏览器引擎空闲回收 |
 
-上面这些（以及引擎、并发、超时、浏览器参数等共 **56 项**）大多可以在网页控制台的「设置」页直接改，
+上面这些（以及引擎、并发、超时、浏览器参数等共 **57 项**）大多可以在网页控制台的「设置」页直接改，
 保存在数据目录的 `settings.json`，重启后生效，不需要编辑器也不需要终端。
 
 **配置的唯一权威就是控制台「设置」页**，`.env` 已经是可选的历史入口：

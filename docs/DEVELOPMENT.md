@@ -963,17 +963,25 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 #### 代理池（`src/direct/proxy-pool.mjs`）
 
 手工给每个号配出口，号一多就是运维负担；代理死了还得人工换。池子只做三段：
-**定期拉列表 → 探活 → 稳定分配**。接线在 `client.mjs`：`config.direct.proxyPool.sources`
-非空才建池，`start()` 立刻刷一次、之后按间隔刷，`onRefresh` 触发 `#applyPoolProxies()`。
+**定期拉列表 → 探活 → 粘性分配**。接线在 `client.mjs`：`config.direct.proxyPool.sources`
+或 `.inline` 非空才建池，`start()` 立刻刷一次、之后按间隔刷，`onRefresh` 触发 `#applyPoolProxies()`。
 
 配置项（**都能在控制台「设置」页改**，也可用环境变量）：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DEEPSEEK_PROXY_POOL_SOURCES` | 空 | 逗号分隔的 URL 或本地文件路径，文件里每行一个代理；**留空 = 不用池子** |
+| `DEEPSEEK_PROXY_POOL_SOURCES` | 空 | 逗号分隔的 URL 或本地文件路径，文件里每行一个代理 |
+| `DEEPSEEK_PROXY_POOL_LIST` | 空 | **直接粘贴的列表**（每行一个，多行文本框）；与上面的来源合并 |
 | `PROXY_POOL_REFRESH_MS` | `900000` | 刷新间隔（下限 `60000`） |
 | `PROXY_POOL_MAX` | `50` | 每次最多取多少候选 |
 | `PROXY_POOL_PROBE_CONCURRENCY` | `6` | 探活并发 |
+
+> **容器部署就用 `DEEPSEEK_PROXY_POOL_LIST`**：不需要往镜像里挂列表文件，也不用为了贴几行代理
+> 去改 compose —— 在控制台「设置」页的多行框里粘贴、保存、点「重启」即可。值存进
+> `data/settings.json`，跟着数据卷持久化，容器重建不丢。
+> 实现上它走 `multiline: true` 的 schema 字段：`validateEnvValue` 对它放行换行
+> （其余字段仍然禁止 —— 换行会把单行值搞坏），前端渲染成 `textarea`。
+> `#readSource` 只对 URL/文件生效，inline 那批直接进候选，**来源全挂也不影响它**。
 
 | 段 | 做什么 | 失败怎么办 |
 |---|---|---|
@@ -1514,7 +1522,7 @@ ApiError(status, message, {type, code, param})
 | POST | `/admin/api/accounts/probe` | 立即复检**运行中的号池**（不消耗消息额度，见 §6.6）；`probeRunning` 串行；返回 `{ok, probed, ms, results}` |
 | POST | `/admin/api/accounts/proxy-pool/refresh` | 立即刷新**出口代理池**（重新拉列表 + 探活，见 §6.7）；没配来源时 400 并提示怎么配 |
 | POST | `/admin/api/accounts/remove` | `{index}`（1 起）；不允许删到空 |
-| GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 56 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`/`dotenv`（见 §13.1、§14.8） |
+| GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 57 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`/`dotenv`（见 §13.1、§14.8） |
 | POST | `/admin/api/config/import-env` | 把 `.env` 里「网页也能改」的项搬进 `settings.json`（只增不改，见 §13.1） |
 | GET | `/admin/api/logs?lines=` | 读 `data/server.log` 尾部（最多 512KB，clamp 50–5000） |
 | POST | `/admin/api/restart` | 分两种形态：源码 → `spawn(node, server-ctl restart)`；打包 exe → 自行重启（见下） |
@@ -1690,7 +1698,7 @@ ApiError(status, message, {type, code, param})
 | 引擎 | `ENGINE`(direct) `POW_BIN`(bin/ds-pow) `DEEPSEEK_BASE_URL` |
 | 账号 | `DEEPSEEK_USER_TOKEN(S)` / `data/auth.json` |
 | 出口 | `DEEPSEEK_PROXIES`（与 token 同序）/ `DEEPSEEK_PROXY`（单代理共用）；控制台「账号」页写的 `data/auth.json#proxies` 优先级更高（见 §6.7） |
-| 代理池 | `DEEPSEEK_PROXY_POOL_SOURCES`（空 = 不用池子）`PROXY_POOL_REFRESH_MS`(15min；下限 60s) `PROXY_POOL_MAX`(50) `PROXY_POOL_PROBE_CONCURRENCY`(6) |
+| 代理池 | `DEEPSEEK_PROXY_POOL_SOURCES`（空 = 不用池子）/ `DEEPSEEK_PROXY_POOL_LIST`（直接粘贴，多行）`PROXY_POOL_REFRESH_MS`(15min；下限 60s) `PROXY_POOL_MAX`(50) `PROXY_POOL_PROBE_CONCURRENCY`(6) |
 | 行为 | `DEEPSEEK_THINKING`(always) `DEEPSEEK_SEARCH`(false) `DEEPSEEK_MANAGE_TOGGLES`(true) `DEFAULT_MODEL` |
 | 伪装 | `DEEPSEEK_DEVICE_PROFILE`(chrome-win) `DEEPSEEK_COLD_START`(true) `DEEPSEEK_HUMAN_TIMING`(true) |
 | 服务 | `HOST`(127.0.0.1) `PORT`(8787) `API_KEY` `CORS_ORIGIN`(*) `LOG_LEVEL`(info) |
@@ -2114,6 +2122,24 @@ runtime  node:22-bookworm-slim   apt 运行时库 + 生产依赖 + chromium-head
 这个顺序是刻意与旧行为相反的。若环境变量优先，compose 里写过的键在网页上改了
 永远不生效，页面还显示「已保存」—— 静默失败比直接报错更糟。
 
+#### 容器里的代理配置：全在网页，不用挂文件也不用改 compose
+
+出口代理这一块刻意做成**零环境变量也能用**，因为容器里挂文件 / 改 compose 都是额外摩擦：
+
+| 想做的事 | 在哪配 | 落在哪 |
+|---|---|---|
+| 每个号一个出口 | 控制台「账号」页「出口代理（每个账号一行）」 | `data/auth.json#proxies` |
+| 一批代理自动分配 | 控制台「设置」页「代理池：直接粘贴列表」（多行） | `data/settings.json#DEEPSEEK_PROXY_POOL_LIST` |
+| 从 URL / 文件拉列表 | 同页「代理池来源」 | `data/settings.json#DEEPSEEK_PROXY_POOL_SOURCES` |
+| 立即探活 / 看池子状态 | 「账号」页「出口代理池」卡片 | — |
+
+三处都落在**数据卷**里，容器重建不丢；改完在控制台点「重启」（容器里是自重启，不需要
+`docker restart`）。compose 里的 `CZ_PROXIES` / `CZ_PROXY` 只留给无人值守部署。
+
+> 回归验证：`scripts/verify-proxy.mjs` 的 pool 段会写 `settings.json` 再重启，确认
+> 配置生效；另有一次性冒烟确认「不设任何环境变量、不挂任何文件」时，网页粘贴的列表
+> 能让两个账号拿到两个不同出口。
+
 几条实现上的取舍：
 
 | 决策 | 原因 |
@@ -2133,7 +2159,7 @@ runtime  node:22-bookworm-slim   apt 运行时库 + 生产依赖 + chromium-head
 
 > 配置目录不可写时仍用 **409** 而不是 500：这是环境限制，不是服务端故障。
 
-配置页现在覆盖 **56 项**，分 8 组渲染（基础 / 运行与并发 / 长上下文 / 号池与限流 /
+配置页现在覆盖 **57 项**，分 8 组渲染（基础 / 运行与并发 / 长上下文 / 号池与限流 /
 服务与鉴权 / 直连特征 / 浏览器引擎 / 其它）。刻意**不放进网页**的只有三类：
 
 | 排除项 | 原因 |
