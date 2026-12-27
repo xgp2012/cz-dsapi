@@ -552,6 +552,56 @@ async function startTlsConnectProxy({ cert, key }) {
 }
 
 /* ------------------------------------------------------------------ *
+ * E. VMess 真机：只有用户自己的节点才能验
+ * ------------------------------------------------------------------ */
+
+/**
+ * VMess 没法在脚本里凭空造一个「真实节点」：它是端到端加密隧道，
+ * 服务端实现（v2ray / xray）不在这个仓库里。所以这一段**必须由用户提供节点**：
+ *
+ *   node scripts/verify-proxy.mjs --only vmess --node 'vmess://eyJhZGQiOi...'
+ *
+ * 单测里的规范服务端能证明「帧格式自洽、双向通」，但证明不了「真实服务端认」。
+ * 这一段补的就是后者。
+ */
+async function verifyVmess() {
+  section('E. VMess 真机节点');
+  const i = process.argv.indexOf('--node');
+  const raw = i > -1 ? process.argv[i + 1] : null;
+  if (!raw) {
+    check('VMess 真机节点', true, '未提供 --node，跳过（单测已覆盖帧格式）');
+    return;
+  }
+
+  let node;
+  try {
+    node = parseProxy(raw);
+  } catch (err) {
+    check('VMess 链接解析', false, err.message);
+    return;
+  }
+  check('VMess 链接解析', node?.kind === 'vmess', `${node?.label} 传输=${node?.network} tls=${node?.tls}`);
+  if (node?.kind !== 'vmess') return;
+
+  // uuid 是凭据，绝不能出现在日志里
+  check('VMess 展示名不含 uuid', !String(node.label).includes(node.uuid), node.label);
+
+  try {
+    const started = Date.now();
+    const res = await proxyFetch(node, `${targetUrl}/`, { method: 'GET' });
+    const ms = Date.now() - started;
+    check(
+      'VMess 隧道 + TLS 到真实上游',
+      res.status < 500,
+      `HTTP ${res.status} ${ms}ms`,
+    );
+    await res.text().catch(() => '');
+  } catch (err) {
+    check('VMess 隧道 + TLS 到真实上游', false, err.message);
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * 主流程
  * ------------------------------------------------------------------ */
 
@@ -573,6 +623,7 @@ try {
   if (!only || only === 'failures') await verifyFailures();
   if (!only || only === 'pool') await verifyPool();
   if (!only || only === 'subscription') await verifySubscription();
+  if (!only || only === 'vmess') await verifyVmess();
 } catch (err) {
   check('脚本异常', false, err.message);
 }

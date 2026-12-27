@@ -5,6 +5,8 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 
+import { decodeVmessUrl, openVmessPipe } from './vmess.mjs';
+
 /**
  * 每号独立出口：把 direct 引擎的 HTTP 请求送到指定代理。
  *
@@ -69,6 +71,9 @@ export function parseProxy(raw) {
   if (raw === undefined || raw === null) return null;
   const text = String(raw).trim();
   if (!text) return null;
+
+  // VMess 分享链接不是「代理地址」，是加密的 JSON，先分流
+  if (/^vmess:\/\//i.test(text)) return decodeVmessUrl(text);
 
   let url;
   try {
@@ -403,6 +408,9 @@ async function resolveIPv4(host) {
  * 这是六种协议的唯一分叉点：新增协议只要在这里加一个分支。
  */
 export async function openPipe(proxy, target, timeoutMs = CONNECT_TIMEOUT_MS) {
+  // VMess 是隧道不是 CONNECT：连节点、握手、分帧全在它自己那一层
+  if (proxy.kind === 'vmess') return openVmessPipe(proxy, target, timeoutMs);
+
   // 先连代理本身（https 代理在这一层就做 TLS），再按协议握手。
   // 整个握手共用一个超时：读写是异步的，没有全局兜底就可能永远挂着。
   let socket;

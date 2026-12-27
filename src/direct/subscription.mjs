@@ -176,6 +176,44 @@ function parseFlowList(text) {
 }
 
 /**
+ * Clash 的 vmess 节点 → `vmess://<base64(JSON)>` 分享链接。
+ *
+ * 为什么要绕一圈：节点字段（ws-opts / servername / cipher…）和分享链接的字段名
+ * 不是一一对应的，直接在这里拼 URL 会把两套命名混乱散落在解析器里。
+ * 统一转成分享链接后，`parseProxy` 只有 `decodeVmessUrl` 一个入口读 vmess。
+ *
+ * `alterId > 0` 是 AES-CFB 老协议，我们没有实现 —— 返回 `skip: 'vmess-legacy'`
+ * 让调用方明确计入 skipped，而不是拼一个连不上的 URL 让探活去失败。
+ */
+function toVmessUrl(item) {
+  const host = String(item.server ?? item.host ?? '').trim();
+  const port = Number(String(item.port ?? '').trim());
+  const uuid = String(item.uuid ?? item.id ?? '').trim();
+  if (!host || !uuid || !Number.isInteger(port) || port < 1 || port > 65535) return { skip: 'invalid' };
+  const aid = Number(item.alterId ?? item.aid ?? 0);
+  if (aid > 0) return { skip: 'vmess-legacy' };
+
+  const wsOpts = item['ws-opts'] ?? item.wsopts ?? {};
+  const wsHeaders = wsOpts.headers ?? {};
+  const payload = {
+    v: '2',
+    ps: String(item.name ?? ''),
+    add: host,
+    port: String(port),
+    id: uuid,
+    aid: '0',
+    scy: String(item.cipher ?? item.scy ?? 'auto'),
+    net: String(item.network ?? item.net ?? 'tcp').toLowerCase(),
+    type: 'none',
+    host: String(wsHeaders.Host ?? wsHeaders.host ?? item.servername ?? ''),
+    path: String(wsOpts.path ?? '/'),
+    tls: isTrue(item.tls) ? 'tls' : '',
+    sni: String(item.servername ?? item.sni ?? ''),
+  };
+  return { url: `vmess://${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')}` };
+}
+
+/**
  * 解析 Clash 配置里的 `proxies:` 与 `proxy-providers:`。
  *
  * 返回 `{ proxies, skipped, providers }`：
@@ -193,6 +231,12 @@ export function parseClashConfig(text) {
     const type = String(item.type ?? '').trim().toLowerCase();
     if (!type) {
       // 没有 type 的条目（比如 proxy-providers 里的 use:）不是节点，忽略
+      return;
+    }
+    if (type === 'vmess') {
+      const result = toVmessUrl(item);
+      if (result.url) proxies.push(result.url);
+      else skipped.set(result.skip, (skipped.get(result.skip) ?? 0) + 1);
       return;
     }
     let scheme = SCHEMES[type];
