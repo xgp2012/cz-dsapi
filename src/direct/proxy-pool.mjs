@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { maskProxy, parseProxy } from './proxy.mjs';
+import { parseProxyList } from './proxy-list.mjs';
+import { parseSubscription } from './subscription.mjs';
+
+// 老调用方（测试、脚本）一直从 proxy-pool 里拿 parseProxyList，保持兼容
+export { parseProxyList };
 
 /**
  * 代理池：从「列表来源」拉一批代理，探活后分给号池里的账号。
@@ -29,39 +34,33 @@ import { maskProxy, parseProxy } from './proxy.mjs';
  * （和 §16.11 里"设备画像长期自洽"同一个理由）。只有该代理冷却时才顺延到下一个。
  */
 
-/** 一行里可能是 `host:port`、`scheme://...`、带凭据、带注释、带引号 */
-export function parseProxyList(text) {
-  const out = [];
-  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
-    let line = rawLine.trim();
-    if (!line || line.startsWith('#') || line.startsWith('//')) continue;
-    // 常见列表格式：`1.2.3.4:8080`、`http://1.2.3.4:8080`、`socks5://u:p@h:1080`、
-    // 以及 CSV 里带逗号的情况（取第一个字段）
-    line = line.replace(/^["']|["',]+$/g, '').trim();
-    if (line.includes(',')) line = line.split(',')[0].trim();
-    if (!line) continue;
-    // 明显不是代理的行（比如 HTML 片段、表头）直接跳过，别让整批失败
-    if (!/^[a-z0-9]+:\/\//i.test(line) && !/^[\w.-]+:\d{1,5}$/.test(line)) continue;
-    out.push(line);
-  }
-  return [...new Set(out)];
+/** 把 skipped 计数变成人能读的一行，例如 `ss×12、vmess×3` */
+function formatSkipped(skipped) {
+  return Object.entries(skipped)
+    .sort((a, b) => b[1] - a[1])
+    .map(([type, count]) => `${type}×${count}`)
+    .join('、');
 }
 
 export class ProxyPool {
   /**
    * @param {{
    *   sources: string[],                    // http(s) URL 或本地文件路径
+   *   inline?: string[],                    // 直接粘贴的代理
+   *   headers?: Record<string,string>,      // 拉取时带的请求头（可选）
    *   probe: (proxy: object) => Promise<{ok: boolean, ms: number, error?: string}>,
    *   logger: object,
    *   refreshMs?: number,
    *   maxSize?: number,
    *   probeConcurrency?: number,
    *   fetchImpl?: typeof fetch,
+   *   onRefresh?: () => void,
    * }} options
    */
   constructor({
     sources = [],
     inline = [],
+    headers = {},
     probe,
     logger,
     refreshMs = 15 * 60_000,
@@ -73,6 +72,8 @@ export class ProxyPool {
     this.sources = sources.filter(Boolean);
     /** 直接粘贴的代理（每行一个）：容器里不需要挂载文件，也不用改 compose */
     this.inline = inline.filter(Boolean);
+    /** 拉取订阅时的请求头（有些服务商的 API 要 token） */
+    this.headers = headers;
     this.probe = probe;
     this.log = logger;
     this.refreshMs = Math.max(60_000, Number(refreshMs) || 15 * 60_000);
@@ -92,6 +93,12 @@ export class ProxyPool {
     this.lastRefreshAt = 0;
     this.lastError = null;
     this.candidates = 0;
+    /** 被跳过的节点类型计数（Clash 里的 ss/vmess 用不了，要让人看见） */
+    this.skipped = {};
+    /** 上次刷新识别出的格式：clash / list / unknown（诊断用） */
+    this.lastKind = null;
+    /** proxy-providers 里展开的 url 数量 */
+    this.providers = 0;
     this.timer = null;
     this.refreshing = null;
   }
@@ -114,13 +121,44 @@ export class ProxyPool {
       // 先放"直接粘贴"的那批：它们不需要网络，来源挂了也照样能用
       candidates.push(...parseProxyList(this.inline.join('\n')));
 
+      const skipped = new Map();
+      const kinds = new Set();
+      /** 从 proxy-providers 收集到的二级 url（只展开一层，避免订阅互相引用打成环） */
+      const providerUrls = new Set();
+
+      const absorb = (parsed) => {
+        candidates.push(...parsed.proxies);
+        kinds.add(parsed.kind);
+        for (const [type, count] of parsed.skipped) {
+          skipped.set(type, (skipped.get(type) ?? 0) + count);
+        }
+        for (const url of parsed.providers) providerUrls.add(url);
+      };
+
       for (const source of this.sources) {
         try {
           const text = await this.#readSource(source);
-          candidates.push(...parseProxyList(text));
+          absorb(parseSubscription(text));
         } catch (err) {
           errors.push(`${source}: ${err.message}`);
         }
+      }
+
+      // proxy-providers：Clash 配置里常见的间接层（配置本身不含节点，只有 url）
+      const providers = [...providerUrls].filter((url) => !this.sources.includes(url)).slice(0, 5);
+      for (const url of providers) {
+        try {
+          const text = await this.#readSource(url);
+          candidates.push(...parseSubscription(text).proxies);
+        } catch (err) {
+          errors.push(`${url}: ${err.message}`);
+        }
+      }
+      this.providers = providers.length;
+      this.skipped = Object.fromEntries(skipped);
+      this.lastKind = kinds.size ? [...kinds].join('+') : null;
+      if (providerUrls.size > providers.length) {
+        errors.push(`proxy-providers 超过 5 个，只展开了前 ${providers.length} 个`);
       }
 
       const unique = [...new Set(candidates)].slice(0, this.maxSize);
@@ -149,7 +187,9 @@ export class ProxyPool {
 
       this.log.info(
         `代理池刷新完成：候选 ${this.candidates} 个，可用 ${this.healthy.length} 个` +
-          `（${Date.now() - startedAt}ms）`,
+          `（${Date.now() - startedAt}ms）` +
+          (this.lastKind ? `，格式 ${this.lastKind}` : '') +
+          (Object.keys(this.skipped).length ? `，跳过 ${formatSkipped(this.skipped)}` : ''),
       );
       if (!this.healthy.length && this.candidates) {
         this.log.warn('代理池里没有可用代理，账号会回落到直连（等于所有号共用本机出口）');
@@ -174,7 +214,10 @@ export class ProxyPool {
     if (/^https?:\/\//i.test(source)) {
       // 注意：这是**部署者配置**的地址，不是客户端可控输入，所以不走 net-guard
       // 的私网拦截（内网自建清单是合理用法）。风险与 baseUrl 同级。
-      const res = await this.fetchImpl(source, { signal: AbortSignal.timeout(15_000) });
+      const res = await this.fetchImpl(source, {
+        headers: this.headers,
+        signal: AbortSignal.timeout(15_000),
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.text();
     }
@@ -268,6 +311,12 @@ export class ProxyPool {
       lastRefreshAt: this.lastRefreshAt || null,
       lastError: this.lastError,
       refreshMs: this.refreshMs,
+      /** 上次拉到的配置是什么格式（clash / list / clash+base64…） */
+      kind: this.lastKind,
+      /** 跳过了哪些类型的节点（ss/vmess 之类，我们用不了） */
+      skipped: this.skipped,
+      /** proxy-providers 展开的二级订阅数 */
+      providers: this.providers,
       // 只暴露打码后的出口，凭据不出网
       proxies: this.healthy.slice(0, 20).map((proxy) => maskProxy(proxy)),
     };

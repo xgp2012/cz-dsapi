@@ -21,6 +21,20 @@ const MODE_OPTIONS = [
   { value: 'replace', label: '替换全部（覆盖号池）' },
 ];
 
+/**
+ * 池子跳过的节点类型汇总，例如 `ss×12、vmess×3`。
+ *
+ * 为什么要显示：Clash 订阅里绝大多数是 ss/vmess，我们只能走 HTTP/SOCKS。
+ * 不显示的话，用户看到「拉到 50 个、可用 2 个」只会以为解析坏了。
+ */
+function skipSummary(skipped) {
+  if (!skipped || typeof skipped !== 'object') return '';
+  return Object.entries(skipped)
+    .sort((a, b) => b[1] - a[1])
+    .map(([type, count]) => `${type}×${count}`)
+    .join('、');
+}
+
 export default function Accounts({ hasToken, onConfigured }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -435,6 +449,18 @@ export default function Accounts({ hasToken, onConfigured }) {
                         : '还没刷新过'}
                     </td>
                   </tr>
+                  {data.proxyPool.kind ? (
+                    <tr>
+                      <td>上次拉取的格式</td>
+                      <td className="mono">{data.proxyPool.kind}</td>
+                    </tr>
+                  ) : null}
+                  {skipSummary(data.proxyPool.skipped) ? (
+                    <tr>
+                      <td>跳过的节点</td>
+                      <td className="mono">{skipSummary(data.proxyPool.skipped)}</td>
+                    </tr>
+                  ) : null}
                   <tr>
                     <td>出口列表（打码）</td>
                     <td className="mono">

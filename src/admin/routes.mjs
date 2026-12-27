@@ -119,6 +119,15 @@ export const ENV_SCHEMA = [
     help: '逗号分隔的 URL 或本地文件路径（每行一个代理）。留空 = 不用池子；不内置公共免费列表',
   },
   {
+    key: 'DEEPSEEK_PROXY_POOL_HEADERS',
+    group: '号池与限流',
+    label: '代理池：拉取请求头',
+    type: 'text',
+    multiline: true,
+    placeholder: 'Authorization: Bearer xxx\nX-Api-Key: xxx',
+    help: '拉订阅 / API 时带的头，每行 `Name: value`；不需要鉴权就留空',
+  },
+  {
     key: 'DEEPSEEK_PROXY_POOL_LIST',
     group: '号池与限流',
     label: '代理池：直接粘贴列表',
@@ -876,6 +885,7 @@ export function createAdminHandler({ config, logger, web, server }) {
       POW_WORKERS: b(config.direct.powWorkers),
       DEEPSEEK_PROXY_POOL_SOURCES: (config.direct.proxyPool?.sources ?? []).join(','),
       DEEPSEEK_PROXY_POOL_LIST: (config.direct.proxyPool?.inline ?? []).join('\n'),
+      DEEPSEEK_PROXY_POOL_HEADERS: config.direct.proxyPool?.headers ?? '',
       PROXY_POOL_REFRESH_MS: b(config.direct.proxyPool?.refreshMs),
       PROXY_POOL_MAX: b(config.direct.proxyPool?.maxSize),
       PROXY_POOL_PROBE_CONCURRENCY: b(config.direct.proxyPool?.probeConcurrency),

@@ -226,6 +226,13 @@ export function loadConfig(rawEnv = process.env) {
           .split(/\r?\n/)
           .map((s) => s.trim())
           .filter(Boolean),
+        /**
+         * 拉取订阅时带的请求头（每行 `Name: value`）。
+         *
+         * 有些代理服务商的 API 要 token 才给列表。这里保留原始文本，由 engine 解析 ——
+         * 解析失败只打日志告警，不让进程起不来（一个手滑的请求头不该把服务搞挂）。
+         */
+        headers: String(env.DEEPSEEK_PROXY_POOL_HEADERS || ''),
         refreshMs: int(env.PROXY_POOL_REFRESH_MS, 15 * 60_000),
         maxSize: int(env.PROXY_POOL_MAX, 50),
         probeConcurrency: int(env.PROXY_POOL_PROBE_CONCURRENCY, 6),

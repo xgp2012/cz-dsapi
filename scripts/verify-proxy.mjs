@@ -365,6 +365,156 @@ async function verifyPool() {
 }
 
 /* ------------------------------------------------------------------ *
+ * 订阅：Clash 配置 / base64 / 鉴权头
+ * ------------------------------------------------------------------ */
+
+async function verifySubscription() {
+  section('代理订阅端到端（Clash 配置 + base64 + 鉴权头）');
+
+  const proxyA = await startSocks5();
+  const proxyB = await startSocks5();
+  const clash = `port: 7890
+mode: rule
+proxies:
+  - name: "ss-ignored"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    password: x
+  - name: "verify-a"
+    type: socks5
+    server: 127.0.0.1
+    port: ${proxyA.port}
+  - name: "verify-b"
+    type: socks5
+    server: 127.0.0.1
+    port: ${proxyB.port}
+`;
+
+  // 假订阅服务器：/clash.yaml 要 Bearer 头；/sub.b64 返回 base64
+  const subServer = http.createServer((req, res) => {
+    if (req.url.startsWith('/sub.b64')) {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(Buffer.from(clash, 'utf8').toString('base64'));
+      return;
+    }
+    const auth = req.headers.authorization ?? '';
+    if (auth !== 'Bearer verify-token') {
+      res.writeHead(401, { 'content-type': 'text/plain' });
+      res.end('unauthorized');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/yaml' });
+    res.end(clash);
+  });
+  const subPort = await new Promise((resolve) => {
+    subServer.listen(0, '127.0.0.1', () => resolve(subServer.address().port));
+  });
+  const subBase = `http://127.0.0.1:${subPort}`;
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'czdsapi-verify-sub-'));
+  fs.writeFileSync(
+    path.join(dataDir, 'auth.json'),
+    JSON.stringify({ tokens: ['verify-token-aaaaaaaa'] }),
+  );
+  const upstream = startProcess([path.join(root, 'test', 'e2e', 'fake-upstream.mjs')], { FAKE_PORT: '0' });
+  const upstreamUrl = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('假上游启动超时')), 10_000);
+    const onData = (chunk) => {
+      const m = String(chunk).match(/"url":"([^"]+)"/);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[1]);
+      }
+    };
+    upstream.child.stdout.on('data', onData);
+  });
+
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const spawnService = (env) =>
+    startProcess([path.join(root, 'src', 'index.mjs')], {
+      DATA_DIR: dataDir,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      LOG_LEVEL: 'info',
+      WARMUP: 'false',
+      SAVE_ARTIFACTS: 'false',
+      RATE_LIMIT_ENABLED: 'false',
+      ENGINE: 'direct',
+      DEEPSEEK_USER_TOKEN: '',
+      API_KEY: '',
+      DEEPSEEK_BASE_URL: upstreamUrl,
+      POW_BIN: path.join(root, 'bin', 'ds-pow'),
+      PROXY_POOL_REFRESH_MS: '60000',
+      ...env,
+    });
+
+  const waitPool = async (expect) => {
+    for (let i = 0; i < 80; i += 1) {
+      try {
+        const h = await (await fetch(`${base}/healthz`)).json();
+        if (expect(h.proxyPool)) return h;
+      } catch {
+        /* 还没起来 */
+      }
+      await sleep(250);
+    }
+    return null;
+  };
+
+  let service = spawnService({
+    DEEPSEEK_PROXY_POOL_SOURCES: `${subBase}/clash.yaml`,
+    DEEPSEEK_PROXY_POOL_HEADERS: 'Authorization: Bearer verify-token',
+  });
+  try {
+    if (!(await waitFor(`${base}/healthz`))) {
+      check('服务启动（带鉴权头拉 Clash 订阅）', false, service.log().slice(-300));
+      return;
+    }
+    const h = await waitPool((p) => p?.healthy >= 2);
+    check('Clash 订阅被解析成 2 个出口', h?.proxyPool?.healthy === 2, JSON.stringify(h?.proxyPool && { kind: h.proxyPool.kind, healthy: h.proxyPool.healthy, skipped: h.proxyPool.skipped }));
+    check('识别出格式是 clash', h?.proxyPool?.kind === 'clash', String(h?.proxyPool?.kind));
+    check('ss 节点被跳过并计数', h?.proxyPool?.skipped?.ss === 1, JSON.stringify(h?.proxyPool?.skipped));
+  } finally {
+    service.child.kill();
+  }
+
+  // 鉴权头不对 → 401，错误要能看见，而不是"拉到了 0 个"这种无声失败
+  service = spawnService({ DEEPSEEK_PROXY_POOL_SOURCES: `${subBase}/clash.yaml`, DEEPSEEK_PROXY_POOL_HEADERS: '' });
+  try {
+    if (await waitFor(`${base}/healthz`)) {
+      const h = await waitPool((p) => p && p.healthy === 0 && p.lastRefreshAt);
+      check('鉴权失败时给出可读错误', /401/.test(h?.proxyPool?.lastError ?? ''), JSON.stringify(h?.proxyPool?.lastError).slice(0, 120));
+    } else {
+      check('鉴权失败时给出可读错误', false, '服务没起来');
+    }
+  } finally {
+    service.child.kill();
+  }
+
+  // base64 订阅
+  service = spawnService({ DEEPSEEK_PROXY_POOL_SOURCES: `${subBase}/sub.b64` });
+  try {
+    if (await waitFor(`${base}/healthz`)) {
+      const h = await waitPool((p) => p?.healthy >= 2);
+      check('base64 订阅也能解析', h?.proxyPool?.healthy === 2, JSON.stringify(h?.proxyPool && { kind: h.proxyPool.kind, healthy: h.proxyPool.healthy }));
+      check('base64 被识别出来', String(h?.proxyPool?.kind).includes('base64'), String(h?.proxyPool?.kind));
+    } else {
+      check('base64 订阅也能解析', false, '服务没起来');
+    }
+  } finally {
+    service.child.kill();
+    upstream.child.kill();
+    subServer.close();
+    proxyA.close();
+    proxyB.close();
+    destroyProxyAgents();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * https:// 代理：用自签 CA 起一个真的 TLS CONNECT 代理
  * ------------------------------------------------------------------ */
 
@@ -422,6 +572,7 @@ try {
   if (!only || only === 'protocols') await verifyProtocols();
   if (!only || only === 'failures') await verifyFailures();
   if (!only || only === 'pool') await verifyPool();
+  if (!only || only === 'subscription') await verifySubscription();
 } catch (err) {
   check('脚本异常', false, err.message);
 }

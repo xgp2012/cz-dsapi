@@ -21,6 +21,88 @@ const quietLogger = () => {
   return { lines, log: { info: push('info'), warn: push('warn'), debug: push('debug') } };
 };
 
+test('订阅：Clash 配置作为来源，自动转成代理进池子', async () => {
+  const { log } = quietLogger();
+  const clash = `proxies:
+  - name: ss-node
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    password: x
+  - name: http-node
+    type: http
+    server: 10.0.0.7
+    port: 8080
+    username: u
+    password: p
+proxy-groups:
+  - name: PROXY
+    type: select
+`;
+  let fetchedHeaders = null;
+  const pool = new ProxyPool({
+    sources: ['https://sub.example/clash.yaml'],
+    headers: { Authorization: 'Bearer t' },
+    logger: log,
+    fetchImpl: async (url, init) => {
+      fetchedHeaders = init?.headers;
+      return { ok: true, status: 200, text: async () => clash };
+    },
+    probe: async () => ({ ok: true, ms: 1 }),
+  });
+
+  await pool.refresh();
+  assert.deepEqual(fetchedHeaders, { Authorization: 'Bearer t' }, '拉取订阅要带上配置的请求头');
+  assert.deepEqual(pool.healthy.map((p) => p.host), ['10.0.0.7']);
+  const status = pool.status();
+  assert.equal(status.kind, 'clash');
+  assert.deepEqual(status.skipped, { ss: 1 }, 'ss 用不了，要能看见被跳过了');
+});
+
+test('订阅：proxy-providers 会再拉一层', async () => {
+  const { log } = quietLogger();
+  const main = `proxies: []
+proxy-providers:
+  p1:
+    type: http
+    url: https://sub.example/nodes.yaml
+`;
+  const nodes = `proxies:
+  - name: n1
+    type: socks5
+    server: 10.0.0.8
+    port: 1080
+`;
+  const urls = [];
+  const pool = new ProxyPool({
+    sources: ['https://sub.example/main.yaml'],
+    logger: log,
+    fetchImpl: async (url) => {
+      urls.push(url);
+      return { ok: true, status: 200, text: async () => (url.includes('nodes') ? nodes : main) };
+    },
+    probe: async () => ({ ok: true, ms: 1 }),
+  });
+
+  await pool.refresh();
+  assert.deepEqual(urls, ['https://sub.example/main.yaml', 'https://sub.example/nodes.yaml']);
+  assert.deepEqual(pool.healthy.map((p) => p.host), ['10.0.0.8']);
+  assert.equal(pool.status().providers, 1);
+});
+
+test('订阅：拿到的不是配置（比如错误页）时，候选为 0 且不抛', async () => {
+  const { log } = quietLogger();
+  const pool = new ProxyPool({
+    sources: ['https://sub.example/x'],
+    logger: log,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => '<html>403</html>' }),
+    probe: async () => ({ ok: true, ms: 1 }),
+  });
+  await pool.refresh();
+  assert.equal(pool.healthy.length, 0);
+  assert.equal(pool.candidates, 0);
+});
+
 test('inline：直接粘贴的列表也能用（容器里不需要挂文件）', async () => {
   const { log } = quietLogger();
   const pool = new ProxyPool({

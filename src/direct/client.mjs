@@ -15,6 +15,7 @@ import {
 import { PowSolver } from './pow.mjs';
 import { destroyProxyAgents, probeProxy, proxyFetch } from './proxy.mjs';
 import { ProxyPool } from './proxy-pool.mjs';
+import { parseHeaderLines } from './subscription.mjs';
 import { applyPatch, collectText, createSseParser, createStreamState, createTextTracker } from './stream.mjs';
 
 const COMPLETION_PATH = '/api/v0/chat/completion';
@@ -145,9 +146,18 @@ export class DirectEngine {
     this.proxyPool = null;
     const poolConfig = config.direct.proxyPool;
     if (poolConfig?.sources?.length || poolConfig?.inline?.length) {
+      let poolHeaders = {};
+      if (poolConfig.headers) {
+        try {
+          poolHeaders = parseHeaderLines(poolConfig.headers);
+        } catch (err) {
+          logger.warn(`拉取代理配置用的请求头不合法，已忽略：${err.message}`);
+        }
+      }
       this.proxyPool = new ProxyPool({
         sources: poolConfig.sources,
         inline: poolConfig.inline,
+        headers: poolHeaders,
         probe: (proxy) => probeProxy(proxy, this.#upstreamTarget()),
         logger: logger.child('proxy-pool'),
         refreshMs: poolConfig.refreshMs,
