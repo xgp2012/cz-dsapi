@@ -442,27 +442,30 @@ DEEPSEEK_PROXIES='socks5://u:p@10.0.0.1:1080,http://10.0.0.2:8080'
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DEEPSEEK_PROXY_POOL_SOURCES` | 空 | 逗号分隔的 URL 或本地文件路径（文件里每行一个代理） |
+| `DEEPSEEK_PROXY_POOL_SOURCES` | 空 | 逗号分隔的**订阅地址或本地文件**：Clash 配置、base64 订阅、纯文本列表都认 |
 | `DEEPSEEK_PROXY_POOL_LIST` | 空 | **直接粘贴的列表**（每行一个，设置页是多行框）；与上面的来源合并 |
+| `DEEPSEEK_PROXY_POOL_HEADERS` | 空 | 拉订阅时带的请求头（每行 `Name: value`），服务商要 token 时用 |
 | `PROXY_POOL_REFRESH_MS` | `900000` | 刷新间隔（下限 `60000`） |
 | `PROXY_POOL_MAX` | `50` | 每次最多取多少候选 |
 | `PROXY_POOL_PROBE_CONCURRENCY` | `6` | 探活并发 |
 
-这五项也能在控制台「设置」页改。**Docker 部署直接用「直接粘贴列表」那一项**：不用挂文件、不用改 compose，粘贴 → 保存 → 点「重启」即可（值存进数据卷里的 `settings.json`）。
+这六项也能在控制台「设置」页改。**Docker 部署直接用「直接粘贴列表」那一项**：不用挂文件、不用改 compose，粘贴 → 保存 → 点「重启」即可（值存进数据卷里的 `settings.json`）。
 
+- **能直接吃 Clash 订阅**：把订阅链接填进「来源」即可。会自动解析 `proxies:`，`type: http`（`tls: true` 当 https）、`socks4`、`socks5` 转成对应的代理；`ss` / `vmess` / `trojan` 这些**不是 HTTP 代理**，会被跳过并在状态里计数（`ss×12` 这种），不会让你以为"拉到了却没用上"。配置里只有 `proxy-providers` 时也会跟着拉一层（最多 5 个）。
 - 只补空缺：上面手工配的出口**永远优先**，池子不覆盖；
 - 分配**粘性**：第一次分到哪个出口就记住它，刷新（顺序变化、新增代理）不会换；只有该出口消失或冷却时才重挑 —— 出口 IP 频繁变化本身就是风控特征；
 - 探活只做「连上 + TLS 握手」，不发请求、不消耗账号额度；来源挂掉不影响服务，池子空了账号回落直连；
 - **不内置公共免费代理列表**：存活率低、出口 IP 早被打烂，「一堆代理 IP 轮流访问同一个账号」比固定家宽 IP 更像机器人 —— 来源得自己给（自建 / 付费代理商 API / 内网清单）。
 
-池子状态在控制台「账号」页的**「出口代理池」**卡片里（可用 / 候选 / 冷却 / 上次刷新 / 部分来源失败原因），右上角有「立即刷新」。
+池子状态在控制台「账号」页的**「出口代理池」**卡片里（可用 / 候选 / 冷却 / 上次刷新 / 格式 / 跳过了哪些节点 / 部分来源失败原因），右上角有「立即刷新」。
 出口挂掉会被冷却 5 分钟，并在**同一次请求里换号**，不会把整轮打死。
 
 上真代理前建议跑一次端到端验证（需要真实网络，会起真实的本地代理进程，只对上游发一个 `GET /`，不消耗额度）：
 
 ```bash
-npm run verify:proxy                     # 6 种协议 + 失败场景 + 池子端到端
+npm run verify:proxy                     # 6 种协议 + 失败场景 + 池子 + 订阅
 npm run verify:proxy -- --only pool      # 只验池子
+npm run verify:proxy -- --only subscription   # 只验 Clash/订阅解析
 npm run verify:proxy -- --https-proxy https://user:pass@host:port   # 用真实 https 代理验
 ```
 
@@ -643,7 +646,7 @@ npm run verify:proxy -- --https-proxy https://user:pass@host:port   # 用真实 
 | `POST /admin/api/accounts` | 保存 token（`{tokens, mode: append\|replace}`） |
 | `POST /admin/api/accounts/verify` | 逐条校验登录态（会真的发一条最短消息） |
 | `POST /admin/api/accounts/remove` | 删除已保存 token（`{index}`，1 起） |
-| `GET /admin/api/config` · `PUT /admin/api/config` | 读 / 写 `data/settings.json`（57 项，重启后生效） |
+| `GET /admin/api/config` · `PUT /admin/api/config` | 读 / 写 `data/settings.json`（58 项，重启后生效） |
 | `GET /admin/api/logs?lines=300` | 读 `data/server.log` 尾部 |
 | `POST /admin/api/restart` | 重启服务（源码 / 打包 / 容器三种形态各有对应路径） |
 
@@ -692,7 +695,7 @@ npm run verify:proxy -- --https-proxy https://user:pass@host:port   # 用真实 
 | `ACCOUNT_PROBE_INTERVAL_MS` | `600000` | 后台探活间隔：复检一个停用/冷却中的账号，通过就自动恢复；`0` 关闭（最小 60000） |
 | `IDLE_SHUTDOWN_MS` | `900000` | 浏览器引擎空闲回收 |
 
-上面这些（以及引擎、并发、超时、浏览器参数等共 **57 项**）大多可以在网页控制台的「设置」页直接改，
+上面这些（以及引擎、并发、超时、浏览器参数等共 **58 项**）大多可以在网页控制台的「设置」页直接改，
 保存在数据目录的 `settings.json`，重启后生效，不需要编辑器也不需要终端。
 
 **配置的唯一权威就是控制台「设置」页**，`.env` 已经是可选的历史入口：

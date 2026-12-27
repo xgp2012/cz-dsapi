@@ -970,8 +970,9 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DEEPSEEK_PROXY_POOL_SOURCES` | 空 | 逗号分隔的 URL 或本地文件路径，文件里每行一个代理 |
+| `DEEPSEEK_PROXY_POOL_SOURCES` | 空 | 逗号分隔的**订阅地址或本地文件**：Clash 配置 / base64 订阅 / 纯文本列表都认 |
 | `DEEPSEEK_PROXY_POOL_LIST` | 空 | **直接粘贴的列表**（每行一个，多行文本框）；与上面的来源合并 |
+| `DEEPSEEK_PROXY_POOL_HEADERS` | 空 | 拉订阅时带的请求头（每行 `Name: value`，多行文本框） |
 | `PROXY_POOL_REFRESH_MS` | `900000` | 刷新间隔（下限 `60000`） |
 | `PROXY_POOL_MAX` | `50` | 每次最多取多少候选 |
 | `PROXY_POOL_PROBE_CONCURRENCY` | `6` | 探活并发 |
@@ -985,9 +986,39 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 
 | 段 | 做什么 | 失败怎么办 |
 |---|---|---|
-| 拉取 | 逐个来源 `fetch`（15s 超时）或读文件 → `parseProxyList` 解析 / 去重 / 限量（注释行、CSV、裸 `host:port` 都能吃） | 单个来源挂了只记 warn，其它来源照用 |
+| 拉取 | 逐个来源 `fetch`（15s 超时，带 `DEEPSEEK_PROXY_POOL_HEADERS`）或读文件 → `parseSubscription()` 解析 → 去重 / 限量 | 单个来源挂了只记 warn，其它来源照用 |
+| 订阅 | Clash 配置 / base64 / 纯文本自动识别；`proxy-providers` 再拉一层（上限 5） | 401/404 进 `lastError`，不会"静默 0 个" |
 | 探活 | 按并发跑 `probeProxy()`：`openPipe()` + TLS 握手 → 按耗时升序 | 探不通的不进池子 |
 | 分配 | `assign(index)` 分给「没有手工配代理」的号 | 池子为空 → 账号回落直连 |
+
+#### 订阅解析（`src/direct/subscription.mjs`）
+
+**为什么要它**：`sources` 原来只能吃「每行一个代理」的纯文本，而现实中大家手里的是
+Clash 订阅/配置。让人手工抄一遍不现实，抄错了还难查。
+
+**识别顺序**（`parseSubscription`）：原文按 Clash 解析 → base64 解码后再按 Clash 解析
+→ 原文按行列表解析 → base64 解码后按行列表。`kind` 会带出去（`clash` / `clash+base64`
+/ `list` / `list+base64` / `unknown`），控制台的池子卡片能看到。
+
+**只收「能当出口用」的协议**：`type: http`（`tls: true` → `https://`）、`socks4`、
+`socks4a`、`socks5`；其余（`ss` / `vmess` / `vless` / `trojan` / `hysteria` / `tuic`…）
+**计数后跳过**，写进 `status().skipped`（例如 `{ss: 12, vmess: 3}`）。
+
+> 这一条是刻意的：静默丢弃会让用户以为「拉到了 50 个节点却一个都没用上」，
+> 而实际上那 50 个里 48 个根本不是 HTTP 代理。把"跳过了什么"摆出来，
+> 用户才能判断是订阅选错了还是解析出问题了。
+
+**YAML 只解析 `proxies:` 这一段**：字段都是标量，为此引入 YAML 库不值得
+（本项目运行时零第三方依赖是刻意的）。解析器兼容缩进、引号、行内注释、
+`- key: value` 与流式 `[{...}]`；单条坏节点（缺 server/port）计入 `invalid`，
+不影响整批。
+
+**请求头**：`DEEPSEEK_PROXY_POOL_HEADERS` 每行 `Name: value`。名字必须是 token 字符，
+值里出现控制字符直接拒绝 —— **CR/LF 是请求头注入的入口**，一个手滑粘贴进来的换行
+就能把请求拆成两个。解析失败只在启动时 warn（`client.mjs` 里 catch），不让进程起不来。
+
+**已知缺口**：`proxy-providers` 只展开一层（防订阅互相引用成环），超过 5 个会告警；
+不解析 clash 的 `rules` / `proxy-groups` 语义（我们只需要节点本身）。
 
 **探活只做「连上 + TLS 握手」，不发 HTTP 请求**：探活跑在后台定时任务里，拿上游接口探活
 等于自己制造消息流量、白烧额度（和 §6.6 的账号探活同一个理由）。能连上并完成握手，
@@ -1522,7 +1553,7 @@ ApiError(status, message, {type, code, param})
 | POST | `/admin/api/accounts/probe` | 立即复检**运行中的号池**（不消耗消息额度，见 §6.6）；`probeRunning` 串行；返回 `{ok, probed, ms, results}` |
 | POST | `/admin/api/accounts/proxy-pool/refresh` | 立即刷新**出口代理池**（重新拉列表 + 探活，见 §6.7）；没配来源时 400 并提示怎么配 |
 | POST | `/admin/api/accounts/remove` | `{index}`（1 起）；不允许删到空 |
-| GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 57 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`/`dotenv`（见 §13.1、§14.8） |
+| GET/PUT | `/admin/api/config` | 读写 `data/settings.json`（`ENV_SCHEMA` 58 项白名单 + 逐项校验 + 掩码保护）；返回 `writable`/`writableHint`/`settingsFile`/`broken`/`dotenv`（见 §13.1、§14.8） |
 | POST | `/admin/api/config/import-env` | 把 `.env` 里「网页也能改」的项搬进 `settings.json`（只增不改，见 §13.1） |
 | GET | `/admin/api/logs?lines=` | 读 `data/server.log` 尾部（最多 512KB，clamp 50–5000） |
 | POST | `/admin/api/restart` | 分两种形态：源码 → `spawn(node, server-ctl restart)`；打包 exe → 自行重启（见下） |
@@ -1698,7 +1729,7 @@ ApiError(status, message, {type, code, param})
 | 引擎 | `ENGINE`(direct) `POW_BIN`(bin/ds-pow) `DEEPSEEK_BASE_URL` |
 | 账号 | `DEEPSEEK_USER_TOKEN(S)` / `data/auth.json` |
 | 出口 | `DEEPSEEK_PROXIES`（与 token 同序）/ `DEEPSEEK_PROXY`（单代理共用）；控制台「账号」页写的 `data/auth.json#proxies` 优先级更高（见 §6.7） |
-| 代理池 | `DEEPSEEK_PROXY_POOL_SOURCES`（空 = 不用池子）/ `DEEPSEEK_PROXY_POOL_LIST`（直接粘贴，多行）`PROXY_POOL_REFRESH_MS`(15min；下限 60s) `PROXY_POOL_MAX`(50) `PROXY_POOL_PROBE_CONCURRENCY`(6) |
+| 代理池 | `DEEPSEEK_PROXY_POOL_SOURCES`（订阅地址/文件；空 = 不用池子）/ `DEEPSEEK_PROXY_POOL_LIST`（直接粘贴，多行）/ `DEEPSEEK_PROXY_POOL_HEADERS`（拉取请求头，多行）`PROXY_POOL_REFRESH_MS`(15min；下限 60s) `PROXY_POOL_MAX`(50) `PROXY_POOL_PROBE_CONCURRENCY`(6) |
 | 行为 | `DEEPSEEK_THINKING`(always) `DEEPSEEK_SEARCH`(false) `DEEPSEEK_MANAGE_TOGGLES`(true) `DEFAULT_MODEL` |
 | 伪装 | `DEEPSEEK_DEVICE_PROFILE`(chrome-win) `DEEPSEEK_COLD_START`(true) `DEEPSEEK_HUMAN_TIMING`(true) |
 | 服务 | `HOST`(127.0.0.1) `PORT`(8787) `API_KEY` `CORS_ORIGIN`(*) `LOG_LEVEL`(info) |
@@ -2130,7 +2161,7 @@ runtime  node:22-bookworm-slim   apt 运行时库 + 生产依赖 + chromium-head
 |---|---|---|
 | 每个号一个出口 | 控制台「账号」页「出口代理（每个账号一行）」 | `data/auth.json#proxies` |
 | 一批代理自动分配 | 控制台「设置」页「代理池：直接粘贴列表」（多行） | `data/settings.json#DEEPSEEK_PROXY_POOL_LIST` |
-| 从 URL / 文件拉列表 | 同页「代理池来源」 | `data/settings.json#DEEPSEEK_PROXY_POOL_SOURCES` |
+| 拉一个 Clash 订阅 / API | 同页「代理池来源」+「拉取请求头」 | `data/settings.json#DEEPSEEK_PROXY_POOL_SOURCES` / `#..._HEADERS` |
 | 立即探活 / 看池子状态 | 「账号」页「出口代理池」卡片 | — |
 
 三处都落在**数据卷**里，容器重建不丢；改完在控制台点「重启」（容器里是自重启，不需要
@@ -2159,7 +2190,7 @@ runtime  node:22-bookworm-slim   apt 运行时库 + 生产依赖 + chromium-head
 
 > 配置目录不可写时仍用 **409** 而不是 500：这是环境限制，不是服务端故障。
 
-配置页现在覆盖 **57 项**，分 8 组渲染（基础 / 运行与并发 / 长上下文 / 号池与限流 /
+配置页现在覆盖 **58 项**，分 8 组渲染（基础 / 运行与并发 / 长上下文 / 号池与限流 /
 服务与鉴权 / 直连特征 / 浏览器引擎 / 其它）。刻意**不放进网页**的只有三类：
 
 | 排除项 | 原因 |
