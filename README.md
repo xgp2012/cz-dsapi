@@ -412,13 +412,14 @@ npm run auth -- --list      # 查看号池（token 打码）
 | `DEEPSEEK_PROXY` | 所有号共用 | 单个代理，只适合单账号；多号共用同一出口等于没做隔离 |
 | 都不配 | – | 直连 |
 
-支持 6 种写法（默认端口：http 代理 `8080`、https 代理 `443`、SOCKS `1080`）：
+支持 7 种写法（默认端口：http 代理 `8080`、https 代理 `443`、SOCKS `1080`）：
 
 | 写法 | 说明 |
 |---|---|
 | `http://host:port` · `https://host:port` | CONNECT 代理；`https` 表示到代理这一段也走 TLS |
 | `socks5://user:pass@host:port` · `socks5h://…` | SOCKS5；`socks5h` 把域名交给代理解析，避免本机 DNS 泄露 |
 | `socks4://user@host:port` · `socks4a://…` | SOCKS4 / SOCKS4a；`socks4` 只支持 IPv4 目标 |
+| `vmess://<base64>` | VMess 分享链接（AEAD，`alterId: 0`；传输 tcp / ws，可叠 TLS） |
 | `host:port` | 省略协议按 http 处理 |
 
 > 地址可以带 `user:pass@`，凭据在日志和页面上都会打码（`socks5://***@host:port`）。
@@ -451,7 +452,8 @@ DEEPSEEK_PROXIES='socks5://u:p@10.0.0.1:1080,http://10.0.0.2:8080'
 
 这六项也能在控制台「设置」页改。**Docker 部署直接用「直接粘贴列表」那一项**：不用挂文件、不用改 compose，粘贴 → 保存 → 点「重启」即可（值存进数据卷里的 `settings.json`）。
 
-- **能直接吃 Clash 订阅**：把订阅链接填进「来源」即可。会自动解析 `proxies:`，`type: http`（`tls: true` 当 https）、`socks4`、`socks5` 转成对应的代理；`ss` / `vmess` / `trojan` 这些**不是 HTTP 代理**，会被跳过并在状态里计数（`ss×12` 这种），不会让你以为"拉到了却没用上"。配置里只有 `proxy-providers` 时也会跟着拉一层（最多 5 个）。
+- **能直接吃 Clash 订阅**：把订阅链接填进「来源」即可。会自动解析 `proxies:`，`type: http`（`tls: true` 当 https）、`socks4`、`socks5`、`vmess` 转成对应的代理；`ss` / `vless` / `trojan` 这些还没实现，会被跳过并在状态里计数（`ss×12` 这种），不会让你以为"拉到了却没用上"。配置里只有 `proxy-providers` 时也会跟着拉一层（最多 5 个）。
+- **VMess 支持 AEAD 节点**（`alterId: 0`，`auto` / `aes-128-gcm` / `chacha20-poly1305` / `none`），传输用 `tcp` 或 `ws`，两者都能叠 TLS —— 也就是订阅里绝大多数现代节点。`alterId>0` 的 legacy 老协议和 `grpc/h2/quic/kcp` 明确报错而不是静默连不上；真机验证要你自己的节点：`node scripts/verify-proxy.mjs --only vmess --node 'vmess://…'`。
 - 只补空缺：上面手工配的出口**永远优先**，池子不覆盖；
 - 分配**粘性**：第一次分到哪个出口就记住它，刷新（顺序变化、新增代理）不会换；只有该出口消失或冷却时才重挑 —— 出口 IP 频繁变化本身就是风控特征；
 - 探活只做「连上 + TLS 握手」，不发请求、不消耗账号额度；来源挂掉不影响服务，池子空了账号回落直连；
@@ -463,7 +465,7 @@ DEEPSEEK_PROXIES='socks5://u:p@10.0.0.1:1080,http://10.0.0.2:8080'
 上真代理前建议跑一次端到端验证（需要真实网络，会起真实的本地代理进程，只对上游发一个 `GET /`，不消耗额度）：
 
 ```bash
-npm run verify:proxy                     # 6 种协议 + 失败场景 + 池子 + 订阅
+npm run verify:proxy                     # 6 种协议 + 失败场景 + 池子 + 订阅（+ vmess 需自带节点）
 npm run verify:proxy -- --only pool      # 只验池子
 npm run verify:proxy -- --only subscription   # 只验 Clash/订阅解析
 npm run verify:proxy -- --https-proxy https://user:pass@host:port   # 用真实 https 代理验

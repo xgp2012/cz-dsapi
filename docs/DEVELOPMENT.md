@@ -826,12 +826,15 @@ unknown → TimeoutError / 上游 5xx / ECONNREFUSED / 其它
 | `socks4://user@host:port` | SOCKS4（只支持 IPv4 目标，本地解析） |
 | `socks4a://user@host:port` | SOCKS4a（域名交给代理解析） |
 | `host:port` | 省略协议按 http 处理（运维常见写法） |
+| `vmess://<base64(JSON)>` | VMess 分享链接：**不是 CONNECT**，是端到端加密隧道（见下节） |
 
 默认端口：http 代理 `8080`、https 代理 `443`、SOCKS `1080`。
 
-六种协议全部收敛到 **`openPipe()`**：拿到一条连到目标 `host:port` 的裸 socket，
-再由 `https.Agent#createConnection` 在它上面做 TLS。所以上层（补全流、附件上传、SSE）
-完全不感知协议差异，**新增一种协议只需要写一个握手**，不碰请求编排。
+前六种是「CONNECT/SOCKS 握手 + 裸 socket」，全部收敛到 **`openPipe()`**：拿到一条连到目标
+`host:port` 的裸 socket，再由 `https.Agent#createConnection` 在它上面做 TLS。所以上层
+（补全流、附件上传、SSE）完全不感知协议差异，**新增一种协议只需要写一个握手**，
+不碰请求编排。VMess 是这个约定的特例（它要自己分帧），但对外同样是「一条双工流」，
+所以上层依然无感。
 
 凭据一律打码（`socks5://***@host:port`），日志和页面上都不会出现密码。
 
@@ -909,14 +912,14 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 
 #### 边界与已知缺口
 
-- **单跳代理**：不做代理链、不做 PAC、不做 TLS 中间人。六种写法之外的（`socks://`、
-  `socks5+http://` 之类）`parseProxy` 直接报错，不假装支持。
+- **单跳代理**：不做代理链、不做 PAC、不做 TLS 中间人。上面七种之外的（`socks://`、
+  `socks5+http://`、`trojan://` 之类）`parseProxy` 直接报错，不假装支持。
 - **TLS 校验保持默认**（`servername` = 目标主机名）。没有提供关闭校验的开关 ——
   代理只应该转发流量，不该成为中间人的理由。
 - **`https://` 代理要验证得先有可信证书**：本地自签会被（正确地）拒绝。验证脚本支持
   `--tls-proxy-ca/cert/key` 指向自签的 CA + 证书，它会带 `NODE_EXTRA_CA_CERTS`
   **重新执行自己**（Node 只允许在进程启动时注入额外 CA），从而在不给生产代码开
-  「跳过校验」开关的前提下验通这一条。六种写法现在都能端到端验证（见下）。
+  「跳过校验」开关的前提下验通这一条。六种 CONNECT 类写法现在都能端到端验证（见下）。
 - **踩过的坑（测试抓到的）**：`new URL('https://host/x').port` 是**空串**（443 是默认端口），
   直接拼会得到 `CONNECT host: HTTP/1.1` 这种畸形请求 —— 代理直接断连，
   而错误只说"代理不可用"。`TunnelAgent` 里显式归一化成 `{host, port}`。
@@ -931,6 +934,7 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 | protocols | 起真实的本地代理（CONNECT 隧道 / SOCKS4 / SOCKS5 / **TLS 包一层的 CONNECT**），对**真实上游**发一个 `GET /`：拿到 HTTP 状态即说明代理握手 + 隧道 + TLS 全通（不碰任何 API，不消耗额度） |
 | failures | 代理端口没人监听、SOCKS5 认证失败、CONNECT 407 —— 错误必须可读且带代理地址 |
 | pool | 起真服务进程 + 两个真 SOCKS5 出口：池子探活出 2 个 → 两个账号分到不同出口 → 两个请求都成功 → **杀掉一个出口后请求仍成功**（冷却 + 换号）→ 写 `settings.json` 重启后配置生效 |
+| vmess | **必须自带节点**（`--node 'vmess://…'`）：隧道 + TLS 到真实上游；没给节点就跳过并说明 —— 真实 VMess 服务端不在这个仓库里，凭空造不出来 |
 
 实测（2026-12，目标 `chat.deepseek.com`）：**六种写法各 HTTP 200 / 100–230ms**；默认 18 项全过，
 带 `--tls-proxy-*` 时 20 项全过。
@@ -944,6 +948,37 @@ serializeBody()    → FormData → multipart（附件上传依赖这条；http.
 > openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 2 -extfile ext.cnf
 > node scripts/verify-proxy.mjs --tls-proxy-ca ca.pem --tls-proxy-cert srv.pem --tls-proxy-key srv.key
 > ```
+
+#### VMess（`src/direct/vmess.mjs`）
+
+**它为什么不能混进 `openPipe` 的协议表**：其它协议是「对代理说一句 CONNECT/SOCKS，
+然后拿到一条裸 TCP」；VMess 是**端到端加密隧道** —— 握手之后每个字节都要过 AEAD 分帧，
+传输层（tcp/ws，可叠 TLS）也得自己实现。所以 `openPipe` 里对 `kind === 'vmess'` 单独分流，
+模块对外只暴露「给我一条连到 target 的双工流」，正好对上 `openPipe` 的既有约定。
+
+| 维度 | 支持 | 不支持（**明确报错**，不静默降级） |
+|---|---|---|
+| 加密 | `auto`/`aes-128-gcm`、`chacha20-poly1305`、`none` | `legacy`（`alterId>0` 的 AES-CFB 老协议） |
+| 传输 | `tcp`、`ws`（都可叠 TLS） | `grpc`、`h2`、`quic`、`kcp` |
+| 命令 | TCP | UDP / Mux |
+
+**协议参数全部照 v2ray-core 抄的，不是凭记忆**（`proxy/vmess/aead`、`proxy/vmess/encoding`）：
+
+- KDF 是**嵌套 HMAC**：每层的*哈希函数*是上一层 HMAC，*键*是路径字符串，
+  最内层是 `HMAC("VMess AEAD KDF", key)` —— 用 `createHmac` 拼不出来，手写了 HMAC 的
+  ipad/opad 两轮。**官方测试向量**（`kdf_test.go`）在单测里比对，
+  这是唯一能证明「和官方实现一致」的办法。
+- `cmdKey = md5(uuid 字节 ‖ "c48619fe-8f02-49e0-b9e9-edf763e17e21")`。
+- 请求头：`authID`（AES-ECB 加密的时间 + crc32）+ 两段 GCM（长度、载荷）+
+  明文里的 `V / IV / Key / responseV / option / sec / cmd / 地址 / padding / fnv1a`。
+- 响应头：两段 GCM，**两段的 IV 都从 responseBodyIV 派生**（键才来自 responseBodyKey）——
+  这一条一开始写错成「从 Key 派生」，单测立刻以 GCM 认证失败暴露。
+- body：`[2 字节大端长度][AEAD 密文]`，每块 nonce 是把计数器写进 IV 前两个字节（从 0 开始）。
+
+> **验证的诚实边界**：单测里那个「服务端」是按规范独立实现的（证帧格式自洽、双向互通），
+> **不等于跟真实 v2ray/xray 互通**。真机验证要用户自己的节点：
+> `node scripts/verify-proxy.mjs --only vmess --node 'vmess://…'`。
+> ws 握手细节、TLS 参数、时间窗口这些差异，只有真节点能暴露。
 
 #### 观测点
 
@@ -1000,12 +1035,13 @@ Clash 订阅/配置。让人手工抄一遍不现实，抄错了还难查。
 → 原文按行列表解析 → base64 解码后按行列表。`kind` 会带出去（`clash` / `clash+base64`
 / `list` / `list+base64` / `unknown`），控制台的池子卡片能看到。
 
-**只收「能当出口用」的协议**：`type: http`（`tls: true` → `https://`）、`socks4`、
-`socks4a`、`socks5`；其余（`ss` / `vmess` / `vless` / `trojan` / `hysteria` / `tuic`…）
-**计数后跳过**，写进 `status().skipped`（例如 `{ss: 12, vmess: 3}`）。
+**收哪些协议**：`type: http`（`tls: true` → `https://`）、`socks4`、`socks4a`、`socks5`、
+`vmess`（转成 `vmess://` 分享链接交给 `decodeVmessUrl`）；其余（`ss` / `vless` / `trojan` /
+`hysteria` / `tuic`…）**计数后跳过**，写进 `status().skipped`（例如 `{ss: 12, trojan: 3}`）。
+`alterId > 0` 的 legacy vmess 节点单独记 `vmess-legacy`，不混在"协议不支持"里。
 
 > 这一条是刻意的：静默丢弃会让用户以为「拉到了 50 个节点却一个都没用上」，
-> 而实际上那 50 个里 48 个根本不是 HTTP 代理。把"跳过了什么"摆出来，
+> 而实际上那 50 个里 48 个根本不是可用的出口协议。把"跳过了什么"摆出来，
 > 用户才能判断是订阅选错了还是解析出问题了。
 
 **YAML 只解析 `proxies:` 这一段**：字段都是标量，为此引入 YAML 库不值得
@@ -2669,7 +2705,7 @@ RISK_LIMITED = 15  RISK_ERROR = 5  RISK_AUTH_FAILED = 100   上限 100
 | 方案 | 为什么没做 |
 |---|---|
 | 每号 60s 消息配额（主动拦截） | 单号场景下第 4 条会被本地挡住等数十秒，**直接违反「不牺牲体验」**。风险分散改由评分排序实现 |
-| 每号独立出口 IP | 唯一能真正解耦多号的措施 —— **已实现**：`src/direct/proxy.mjs`（http / https / socks4 / socks4a / socks5 / socks5h 六种写法收敛到 `openPipe()`）+ `src/direct/proxy-pool.mjs`（代理池自动补空缺）+ `AccountPool.proxy` + `client.mjs#request` 统一收口；控制台「账号」页可编辑，见 §6.7 |
+| 每号独立出口 IP | 唯一能真正解耦多号的措施 —— **已实现**：`src/direct/proxy.mjs`（http / https / socks4 / socks4a / socks5 / socks5h 六种 CONNECT 类写法 + `src/direct/vmess.mjs` 的 VMess 隧道，全部收敛到 `openPipe()`）+ `src/direct/proxy-pool.mjs`（代理池自动补空缺）+ `AccountPool.proxy` + `client.mjs#request` 统一收口；控制台「账号」页可编辑，见 §6.7 |
 | 对数正态拉长冷路径尾（p99 到 1.5s+） | 统计上更像人，但均值会涨 100–300ms，属于牺牲体验 |
 
 ### 16.12 改控制台前端
